@@ -147,6 +147,12 @@ P② make patch   (= tools/make_patch_pck.py <GDRE> out/patch/czt-patch.pck --go
 
 P③ 拷入 game\patches\czt-patch.pck。游戏启动即叠加, 日志打印 [PATCH] 已叠加 czt-patch.pck。
 
+P③' 想只要一个 pck (离线合并, 发行包默认走这条):
+    python tools\apply_patch_pck.py <GDRE目录> game\czt.pck out\patch\czt-patch.pck
+    把补丁里 17 个 .gdc 真的写进主 pck (GDRE --pck-patch 逐个注入, 约 1 分钟),
+    原 pck 自动备份成 czt.pck.orig。产出的 pck 单独拷进游戏目录就能用, 不需要 patches 目录。
+    两种方式游戏行为完全一致; 合并后再放 patches 也只是同内容覆盖一次, 无害。
+
 P④ 验证:
     - 日志有 [PATCH] 已叠加 + MODS ["..."] 正常 (mod_manager 被替换 → ROOT 走 Portable 才找得到 mods)
     - 反编译补丁 pck 做 16 项特征断言 (见 V④ 清单; tools/unpack_patch.py 直接吃补丁 pck)
