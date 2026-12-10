@@ -11,13 +11,21 @@
 ## 1. 结论（TL;DR）
 
 第三方「懒人补丁包」整替 14 个脚本字节码、且基于旧版 main 编译——上游新修复只要涉及
-这 14 个脚本，打完补丁就在运行时被覆盖。现在有两套处理路线：
+这 14 个脚本，打完补丁就在运行时被覆盖。现在有三套处理路线：
 
-**路线 V（当前主用，推荐）—— vendor 源码级合并：**
+**路线 P（当前主用，推荐）—— 运行时补丁 pck，不碰主 pck：**
+- 主 `czt.pck` 保持"上游源码 + 本仓库新增脚本"的**纯净导出**（`make win` 直接产物，不注入任何东西）。
+- 我们改过的 17 个脚本编译成**独立补丁包** `patches/czt-patch.pck`（约 600 KB），
+  由 `boot.gd` 在启动最早期 `load_resource_pack(..., true)` 叠加。
+- 上游更新时**只换主 pck，`patches/` 原样留着继续生效**；我们日常改脚本只重出 600 KB 补丁。
+- 构建：`make win`（主 pck）+ `make patch`（补丁），两步互不覆盖。
+- 限制：主 pck 必须含 `boot.gd`（挂载代码），所以**不能直接拿上游官方 pck 用**，要用我们导出的。
+- 细节见第 4 节「路线 P」；验证看日志 `[PATCH] 已叠加` + `MODS [...]` 正常。
+
+**路线 V（备选，保留）—— vendor 源码合并 + 整替注入：**
 - 补丁作者的全部改动（约 1600 行）已**源码级并入 `vendor/lazy-patch/`**（14 个 .gd，
   在上游含 PR #14/#15 + 本仓库便携改动的基础上逐函数合入作者特性）。
-- 构建只需 `make win` → `tools/build_vendor_pck.py`：编译 vendor 的 14 个 .gd 整替回 pck。
-- **一步到位，取代**「双击懒人补丁包 + make_portable_mods.py + merge_pr_items.py」三步。
+- 构建 `make win` → `tools/build_vendor_pck.py`：编译 vendor 的 14 个 .gd 整替回 pck。
 - 上游更新 = 正常 `git merge`；若新 diff 命中这 14 个文件，**按第 4 节 V① 的三方合并流程**
   重同步 vendor（`git merge-file`，比 `tools/apply_author_hunks.py` 逐段套用可靠得多）后重编。
 - 完整性证明：`vendor/lazy-patch/MANIFEST.txt` 记录 14 个文件"编译→反编译"与发行版
@@ -125,7 +133,44 @@ battle 作者加的是物理插值/遮挡物/调试 HUD，main_menu 作者改动
 前提：`D:\AI\Work\test\tools-bin\gdre\`（GDRE v2.7.4）与项目 venv 的 `zstandard` 可用。
 （用 `cztgodot\.venv\Scripts\python.exe` 跑，PATH 里裸 python 没有 zstandard。）
 
-### 路线 V —— vendor 源码合并（主用）
+### 路线 P —— 运行时补丁 pck（当前主用）
+
+```text
+P① make win
+    → out/win/czt.pck 是「上游源码 + boot/pad/portable/guide_panel」的纯净导出, 不含任何注入。
+    拷入 game\czt.pck (回滚点: 先 copy 一份 czt.pck.beforepatch_<日期>)。
+
+P② make patch   (= tools/make_patch_pck.py <GDRE> out/patch/czt-patch.pck --godot=<引擎>)
+    编译 17 个脚本成 .gdc, 用 PCKPacker 打成 patches/czt-patch.pck:
+      14 个 vendor/lazy-patch (懒人补丁作者改动) + pad.gd + portable.gd + field/guide_panel.gd
+    路径必须是 res://scripts/xxx.gdc, 与主 pck 条目一字不差, 否则覆盖不上。
+
+P③ 拷入 game\patches\czt-patch.pck。游戏启动即叠加, 日志打印 [PATCH] 已叠加 czt-patch.pck。
+
+P④ 验证:
+    - 日志有 [PATCH] 已叠加 + MODS ["..."] 正常 (mod_manager 被替换 → ROOT 走 Portable 才找得到 mods)
+    - 反编译补丁 pck 做 16 项特征断言 (见 V④ 清单; tools/unpack_patch.py 直接吃补丁 pck)
+    - 删掉 patches\ 目录再启动 = 纯净上游行为 (回退/对照用)
+
+上游更新时:
+    git merge origin/main → 命中 vendor 14 文件则按 V① 三方合并 → make win + make patch 重出两件套。
+    用户侧只需替换 czt.pck; patches\czt-patch.pck 在补丁重出前也照常生效 (它按路径覆盖, 与主 pck 内容无关)。
+```
+
+**为什么挂在 `boot.gd` 的 `_init` 里（关键坑，实测）**：
+- `_ready` → 太晚：整棵 autoload 树就绪才触发，Game/Mods/Pad 的脚本早已加载并缓存，
+  补丁只对之后加载的场景脚本生效（title 变了、MODS 没变）。
+- `_enter_tree` → 仍然太晚：实测同上（引擎在 add_child 之前就 load 了整批 autoload 脚本）。
+- `_init` → 有效：`Boot.new()` 时执行，早于 Game 的 load。实测 `MODS [PATCH]` 与
+  `TITLE [PATCH]` 同时出现，autoload + 场景脚本全部被替换。
+- 推论：**`boot.gd` 必须留在主 pck**（它正在运行，补丁换不掉自己），且必须是第一个 autoload。
+
+**为什么不用 `override.cfg` 注入 boot（让官方 pck 也能用）**：
+`override.cfg` 的 autoload 只认 `res://`（在 pck 里，官方 pck 没有 boot）或 `user://`（= APPDATA，
+破便携），且导出用 `script_export_mode=2`，发行模板没有 GDScript 编译器，**加载不了明文 .gd**。
+所以「官方 pck + 外置 boot」这条路走不通，主 pck 只能由我们导出。
+
+### 路线 V —— vendor 源码合并（备选 / 回退）
 
 ```text
 V① 仓库侧先合上游：git fetch origin; git merge origin/main (或 git fetch origin pull/N/head:prN; git merge prN)。

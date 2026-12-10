@@ -12,8 +12,11 @@ UHD_OUT ?= $(OUT)_4k
 HD     ?=
 HD_ARG := $(if $(filter 1,$(HD)),--hd,$(if $(filter 0,$(HD)),--sd,))
 VENV   := .venv
-PY     := $(VENV)/bin/python -I
+# Windows 的 venv 在 Scripts/, macOS/Linux 在 bin/
+PY     := $(if $(wildcard $(VENV)/Scripts/python.exe),$(VENV)/Scripts/python.exe,$(VENV)/bin/python) -I
 T      := tools
+# GDRE 工具链 (反编译/编译 .gdc, 打补丁 pck 用); 默认放在仓库同级 tools-bin/gdre
+GDRE   ?= ../tools-bin/gdre
 
 # 产物的「代表文件」: 存在且比依赖新就不重做
 TEXTURES := $(OUT)/textures/.done
@@ -418,6 +421,12 @@ win: check-godot ## 导出 Windows 版 → out/win/czt.exe (+ czt.pck), 素材�
 	@rm -f out/win/packs/*.pck
 	@for f in $(PACKS)/*.pck; do case "$$f" in */hd4.pck) ln -f "$$f" out/hd4.pck;; *) ln -f "$$f" out/win/packs/;; esac; done
 	@cp tools/win_readme.txt out/win/说明.txt
+
+patch: ## 运行时补丁 pck → out/patch/czt-patch.pck (只含我们改的 17 个脚本; 游戏从 <程序目录>/patches/ 叠加, 不动主 pck)
+	$(PY) $(T)/make_patch_pck.py "$(GDRE)" out/patch/czt-patch.pck --godot="$(GODOT)"
+
+patch-check: ## 只验证 17 个脚本都能编译, 不产出 pck
+	$(PY) $(T)/make_patch_pck.py "$(GDRE)" out/patch/_check.pck --godot="$(GODOT)" --check
 
 win-lite: check-godot cnb-key dojo-data tex-swaps rebirth-data ## 导出 Windows 本机提取版 → out/win_lite/ (czt.exe + czt.pck + 说明; 提取程序由游戏从 CNB 自动下载, 见 updater.gd); 发布: tools/release.py publish
 	@rm -rf out/win_lite && mkdir -p out/win_lite
