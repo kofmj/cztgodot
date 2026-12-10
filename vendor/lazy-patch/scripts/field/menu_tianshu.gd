@@ -12,7 +12,7 @@ extends RefCounted
 ##     (2022+212(r+c), 1000, 6179−212(r−c)); 房舍位置 (2632+212(r+c)+dx, 6550−212(r−c)+dz); 放置中悬空 y=2000;
 ##     可建格画黄色、占地格蓝 (可放) / 红 (不可放); 确认框 0144/1 (310,250)「屋舍建造确定?」, 扣 1 级费用, 音效 0x215
 ##   屋舍详情按钮 (307+30k, 77): 工房「生产」→ TianshuProd (状态 2–6), 「拆除」(不退资源, 最后一幢住房不能拆)
-##   仙术道场「修练 / 法术」→ TianshuDojo (状态 8); 转生台「封印之蛋召妖魔」→ TianshuProd (rebirth, 状态 3/7); 房舍升级没做
+##   仙术道场「修练 / 法术」→ TianshuDojo (状态 8); 转生台第 1 个按钮 → TianshuRebirth (状态 9, 封印之蛋召唤居民); 鬼神阵「升级」→ 升级预览 (子状态 4, 0x4a0ede), 见「屋舍升级」一节
 
 const TB := "ui/all_sys/0141_天书_主介面底图/%03d.png"
 const BUILD := "ui/all_sys/0142_天书_建筑介面/%03d.png"
@@ -29,6 +29,7 @@ const PAL19 := Color8(166, 124, 82)
 const PAL24 := Color8(237, 192, 95)
 const PAL20 := Color8(192, 80, 88)
 const PAL16 := Color8(229, 69, 16)
+const PAL23 := Color8(89, 86, 143)
 const BTN_X := [560, 610, 660, 740]
 
 const VIEW_SCALE: = 2.0
@@ -64,6 +65,8 @@ const HBTN_DEL := [0, 1, 4]
 const HBTN_CFG := [6, 7, 2]   # 配置 (9023 qq14/15)
 const HBTN_TRAIN := [12, 13, 5]   # 仙术道场「修练」(9023 qq23/24, 0x4a022a)
 const HBTN_MAGIC := [15, 16, 6]   # 仙术道场「法术」(9023 qq26/27)
+const HBTN_UP := [9, 10, 3]   # 鬼神阵「升级」(9023 qq17/18; 0x49ff24 按钮表 qq 0xe / 0x11 / 0x14 = 配置 / 升级 / 拆除, 动作 2 / 3 / 4)
+const HBTN_REBIRTH := [3, 4, 7]   # 转生台第 1 个按钮: 图标同工房 (0x4a01cf: qq 0xb / 动作 1, 同機關工房 0x49f7ae) → 状态 9 (0x49e76e)
 
 var m: MainMenu
 var tab := 0          # 打开的分页: 0 无 / 1 建造 / 2 居民 / 3 屋舍
@@ -80,12 +83,14 @@ var _cam: OrigCamera
 var _offset := Vector3.ZERO
 var _models: Array = []   # [节点, 名称函数, 类型/居民]
 var _drag_x := -1.0
-var mode := ""          # "" 普通 / place 放置 / confirm 建造确认 / prod 生产 / demolish 拆除确认
+var mode := ""          # "" 普通 / place 放置 / confirm 建造确认 / prod 生产 / demolish 拆除确认 / upgrade 升级预览
 var hbtn := -1          # 屋舍详情按钮焦点 (−1 = 在清单)
 var dlg := 0            # 确认框焦点 0 确定 / 1 取消
 var prod: TianshuProd
 var res: TianshuRes
 var dojo: TianshuDojo
+var rebirth: TianshuRebirth
+var guard: TianshuGuard   # 鬼神阵配置 (状态 7)
 var exiled: Array = []    # 流放名单 (0xea4d9c; 打开 / 离开天书时清空)
 var ghost: Dictionary   # 放置中的房舍 {type, row, col, orient, angle}
 var _ghost_node: FieldActor
@@ -130,7 +135,22 @@ func _init(menu: MainMenu) -> void:
 					State.ts_residents.push_front({"id": int(id), "house": 0})
 	res = TianshuRes.new(self)
 	dojo = TianshuDojo.new(self)
+	rebirth = TianshuRebirth.new(self)
+	guard = TianshuGuard.new(self)
 	for arg in OS.get_cmdline_user_args():
+		if arg == "--ts-rebirth" and not State.ts_houses.any(func(h): return int(h.type) == 11):
+			# 调试: 加一座转生台 (不占建造格, 只测转生台画面; 同 field 的 --ts-dojo)
+			var sq := 1
+			while State.ts_houses.any(func(h): return int(h.seq) == sq):
+				sq += 1
+			State.ts_houses.append({"type": 11, "pos": [6500, 1000, 5200], "seq": sq, "row": 10, "col": 10, "orient": 0, "angle": 45.0})
+		if arg == "--ts-rebirth-open":   # 调试: 打开天书后直接进转生台画面
+			for h in State.ts_houses:
+				if int(h.type) == 11:
+					tab = 3
+					sel = State.ts_houses.find(h)
+					mode = "rebirth"
+					rebirth.open(h)
 		if arg.begins_with("--ts-dojo-open="):   # 调试: 打开天书后直接进道场画面 (train / magic)
 			for h in State.ts_houses:
 				if int(h.type) == 10:
@@ -155,6 +175,10 @@ func free_fx() -> void:
 		res.free_fx()
 	if dojo:
 		dojo.free_fx()
+	if rebirth:
+		rebirth.free_fx()
+	if guard:
+		guard.free_fx()
 	if is_instance_valid(_vp):
 		_vp.queue_free()
 	if is_instance_valid(_view):
@@ -228,9 +252,8 @@ func _place_models() -> void:
 		(e[0] as Node).queue_free()
 	_models.clear()
 	for h in State.ts_houses:
-		var t: Array = TYPES[int(h.type)]
 		var g := Vector3(h.pos[0], h.pos[1], h.pos[2]) + (_rise_off(int(h.seq)) if _rise.has(int(h.seq)) else Vector3.ZERO)
-		var a := _actor(int(t[1]), g, float(h.get("angle", 45.0)))
+		var a := _actor(house_obj(h), g, float(h.get("angle", 45.0)))   # +0xa8: 鬼神阵升级后换成新等级的模型
 		if a:
 			_models.append([a, h, 0])
 	for r in State.ts_residents:
@@ -381,13 +404,38 @@ func house_label(h: Dictionary) -> String:
 	var t := int(h.type)
 	if t <= 3:
 		return house_name(h)
-	if t == 11:
-		return "%s: 蛋 %d 颗" % [house_name(h), State.item_count(TianshuProd.egg_item())]
-	return "%s: %d/%d " % [house_name(h), _workers(h), int(TYPES[t][2])]
+	return "%s: %d/%d " % [house_name(h), _workers(h), house_cap(h)]
 
 
 func _workers(h: Dictionary) -> int:
 	return h.get("slots", []).size()
+
+
+## 房舍等级 (记录 +0x184 字节)。建造时 (0x49ad32 跳转表): 茅草屋 1、木造屋 2、砖瓦屋 3、其他 1;
+## 鬼神阵升级 (0x4a35a7) 每次 +1, 最高 5。旧存档没有这个字段 → 按建造值
+static func house_level(h: Dictionary) -> int:
+	return int(h.get("level", {2: 2, 3: 3}.get(int(h.type), 1)))
+
+
+## 房舍记录 +0xa8 = 这一级的 ObjDATA 号, 也是画房舍用的 ACT (0x4a1a8e → 0x41d1e3)。
+## 按类型 / 等级取号同 0x4a2907 / 0x4a35a7: 1–3 固定 9501–9503; 4 9503+级, 5 9506+级, 6 9509+级, 7 9512+级,
+## 8 9515+级, 9 9518+级 (鬼神阵 1–5 级 = 9519–9523), 10 9523+级, 11 固定 9526
+static func house_obj(h: Dictionary, lv := -1) -> int:
+	var t := int(h.type)
+	if lv < 0:
+		lv = house_level(h)
+	var base := {4: 9503, 5: 9506, 6: 9509, 7: 9512, 8: 9515, 9: 9518, 10: 9523}
+	if base.has(t):
+		return int(base[t]) + lv
+	return int(TYPES[t][1])
+
+
+## 房舍位置数 (记录 +0x130): 建造时按类型 (TYPES 第 3 项); 鬼神阵每升一级 +1 (0x4a35f6 inc [+0x130]) → 位置数 = 等级
+static func house_cap(h: Dictionary) -> int:
+	var t := int(h.type)
+	if t == 9:
+		return int(TYPES[9][2]) + house_level(h) - 1
+	return int(TYPES[t][2])
 
 
 func capacity() -> int:
@@ -478,6 +526,7 @@ func draw(_tt: float, delta: float) -> void:
 	_walk_tick(delta)
 
 
+	_upgrade_tick(delta)
 	var vsz: = Vector2i(Game.ui_vp() * VIEW_SCALE)
 	if is_instance_valid(_vp) and _vp.size != vsz:
 		_vp.size = vsz
@@ -487,11 +536,15 @@ func draw(_tt: float, delta: float) -> void:
 	_camera_input(delta)
 	var c := m._c
 	var mp := m.mouse()
-	var page_open := mode in ["prod", "config", "dojo"] or (tab in [1, 2, 3] and mode not in ["place", "confirm"])
+	var page_open := mode in ["prod", "config", "gconfig", "dojo", "rebirth"] or (tab in [1, 2, 3] and mode not in ["place", "confirm"])
 	if tab != 2 and mode != "config":
 		res.hide_models()
 	if mode != "dojo":
 		dojo.hide_models()
+	if mode != "rebirth":
+		rebirth.hide_models()
+	if mode != "gconfig":
+		guard.hide_models()
 	_view.visible = not page_open
 	if mode in ["place", "confirm"]:
 		if mode == "place":
@@ -532,8 +585,14 @@ func draw(_tt: float, delta: float) -> void:
 			_draw_confirm("屋舍建造确定?")
 		"config":
 			res.draw_config()
+		"gconfig":
+			guard.draw()
 		"dojo":
 			dojo.draw()
+		"rebirth":
+			rebirth.draw(delta)
+		"upgrade":
+			_draw_upgrade()
 		"leave":
 			_draw_leave()
 		_:
@@ -777,6 +836,7 @@ func _build_confirmed() -> void:
 	var h := ghost.duplicate()
 	h.seq = seq
 	h.pos = [pos.x, pos.y, pos.z]
+	h.level = house_level(h)   # 0x49ad32: 建造时的等级 (+0x184)
 	_build_smoke(h)
 	if OS.get_cmdline_user_args().has("--trace-ui"):
 		print("TS_BUILD seq=%d type=%d pos=%s angle=%s row=%d col=%d" % [seq, t, str(h.pos), str(h.angle), int(h.row), int(h.col)])
@@ -847,15 +907,18 @@ func _place_ok() -> void:
 func house_buttons(h: Dictionary) -> Array:
 	var t := int(h.type)
 	var out: Array = []
-	if (t >= 4 and t <= 8) or t == 11:
+	if t >= 4 and t <= 8:
 		out.append(HBTN_PROD)
+	if t == 11:
+		out.append(HBTN_REBIRTH)
 	if (t >= 4 and t <= 7) or t == 9:   # 鬼神阵: 配置护驾 (位置 0 = 主护驾)
 		out.append(HBTN_CFG)
+	if t == 9:   # 0x49ff24: 鬼神阵三个按钮 配置 / 升级 / 拆除
+		out.append(HBTN_UP)
 	if t == 10:
 		out.append(HBTN_TRAIN)
 		out.append(HBTN_MAGIC)
-	if t != 9:
-		out.append(HBTN_DEL)
+	out.append(HBTN_DEL)
 	return out
 
 
@@ -866,7 +929,9 @@ func _sel_house() -> Dictionary:
 
 func _draw_houses() -> void:
 	var hs := State.ts_houses
+	_upgrade_apply()
 	_list_panel("现有屋舍清单", hs.map(func(h): return house_name(h)))
+	_draw_level_icons()
 	if hs.is_empty():
 		return
 	var h := _sel_house()
@@ -878,7 +943,7 @@ func _draw_houses() -> void:
 	elif t == 11:   # 转生台没有工人, 只显示手里的封印之蛋
 		_bold("封印之蛋 %d 颗" % State.item_count(TianshuProd.egg_item()), Vector2(40, 138), 14, PAL15)
 	else:
-		_bold("工作人数 %d/%d" % [_workers(h), int(TYPES[t][2])], Vector2(40, 138), 14, PAL15)
+		_bold("工作人数 %d/%d" % [_workers(h), house_cap(h)], Vector2(40, 138), 14, PAL15)
 	var bs := house_buttons(h)
 	var mp := m.mouse()
 	var yb: int = UiAct.bounce(67, int(_t * 35.0)) - 67   # 0x4a062e: y0 = 67, 画在 trunc(y + 10)
@@ -886,10 +951,43 @@ func _draw_houses() -> void:
 		var on := hbtn == k or Rect2(307 + 30 * k, 72, 25, 35).has_point(mp)
 		m._img(HOUSE_ICON % int(bs[k][1 if on else 0]), Vector2(307 + 30 * k, 77 + yb if hbtn == k else 77))
 		if on and mode == "":
-			_hint = "转生" if (t == 11 and int(bs[k][2]) == 1) else {1: "生产", 2: "配置", 4: "拆除", 5: "修练", 6: "法术"}.get(int(bs[k][2]), "")
+			_hint = {1: "生产", 2: "配置", 3: "升级", 4: "拆除", 5: "修练", 6: "法术", 7: "生产"}.get(int(bs[k][2]), "")   # 转生台按钮和工房同一个 (原版动作码都是 1); 提示字表 0x4e6ca0
+	if t == 9:
+		_draw_guard_info(h)
 	if t == 10:
 		_draw_dojo_info(h)
-	wrap_text(str(_cost(t).get("desc", "")), Vector2(30, 467), 490)
+	wrap_text(str(_db.get(str(house_obj(h)), {}).get("desc", "")), Vector2(30, 467), 490)   # 这一级的 ObjDATA 说明 (0x4a01b1)
+
+
+## 屋舍清单行尾的等级星 (0x49f4ae): 类型 ≥ 4 且等级 > 1 时画 9023 qq 0x2a+等级 (0146 第 12+等级 帧) 在 (清单 x+0x67, 行 y+0x29)
+func _draw_level_icons() -> void:
+	var hs := State.ts_houses
+	for k in mini(hs.size(), 16):
+		var lv := house_level(hs[k])
+		if int(hs[k].type) >= 4 and lv > 1:
+			m._img(ICON % (12 + lv), Vector2(663, 108 + 25 * k))
+
+
+## 鬼神阵的屋舍详情 (0x49feb8–0x4a01be; 左面板原点 (7,67)): 等级 > 1 画等级星 (440,127);
+## 图标 qq 0x26 (312,177) +「主 护 驾」(332,178) + 主护驾 (位置 0) 名字 (329,201) 色 16;
+## 「后备妖魔」(329,244) + 图标 (309,243) + 位置 1.. 的名字 (329, 244+22k) 色 23。原版字号 16 → 14 (同道场)
+func _draw_guard_info(h: Dictionary) -> void:
+	var lv := house_level(h)
+	if lv > 1:
+		m._img(ICON % (12 + lv), Vector2(440, 127))
+	m._img(ICON % 6, Vector2(312, 177))
+	_bold("主 护 驾", Vector2(332, 178), 14, PAL14)
+	var sl: Array = h.get("slots", [])
+	if sl.size():
+		var o := Battle.obj(int(sl[0]))
+		if not o.is_empty():
+			_bold(str(o.get("name", "")), Vector2(329, 201), 16, PAL16)
+	_bold("后备妖魔", Vector2(329, 244), 14, PAL14)
+	m._img(ICON % 6, Vector2(309, 243))
+	for k in range(1, sl.size()):
+		var o := Battle.obj(int(sl[k]))
+		if not o.is_empty():
+			_bold(str(o.get("name", "")), Vector2(329, 244 + 22 * k), 16, PAL23)
 
 
 ## 仙术道场的屋舍详情 (0x4a022a–0x4a05dd): 「师范妖魔」+ 师范名字, 「学习法术」+ 仙术名 + 当前修练进度 / 需要值
@@ -922,8 +1020,14 @@ func _house_action(k: int) -> void:
 			mode = "prod"
 			Game.play_sound(0x200)
 		2:
-			mode = "config"
-			res.open_config(h)
+			if int(h.type) == 9:   # 鬼神阵: 专门的状态 7 (0x49e403), 不是工房的配置画面
+				mode = "gconfig"
+				guard.open(h)
+			else:
+				mode = "config"
+				res.open_config(h)
+		3:
+			_upgrade_button()
 		4:
 			mode = "demolish"
 			dlg = 0
@@ -931,6 +1035,144 @@ func _house_action(k: int) -> void:
 		5, 6:
 			mode = "dojo"
 			dojo.open(h, int(bs[k][2]) == 6)
+		7:
+			mode = "rebirth"
+			rebirth.open(h)
+
+
+# ---------------- 屋舍升级 (鬼神阵) ----------------
+# 屋舍详情第 2 个按钮 (鼠标 0x49e42b / 键盘 0x49e6ca): 等级 = 5 →「等级最高，无法再升级!」+ 0x20e;
+#   否则子状态 [0xea26d8] = 4 (升级预览, 绘制 0x4a0ede, 输入 0x49d97b), 焦点 [0xea26ec] = 0, 音效 0x200。
+# 升级预览里: 确认键第一次只把焦点移到「确定升级」(0x202), 第二次 / 鼠标点按钮才升级; 取消键焦点在按钮上时只移回焦点 (无音效),
+#   否则回屋舍详情 (0x202)。
+# 升级 (0x49da6a): 先回屋舍详情; 已满级 (鬼神阵 5 / 工房 4–7 3) → 0x20e; 0x4a2907(类型, 等级+1) 四项资源都够才一起扣
+#   (下一级 ObjDATA 的费用), 不够 →「资源不足，无法升级!」+ 0x20e; 够 → 忙标志 [0xea2d4c] = 1, 特效 0x4a38f6 类型 2
+#   (ACT 8001 动作 1「天書升級」, 61 帧, 位置 (4900,2300,1800) = 屋舍详情 3D 预览模型的位置) + 音效 0x216。
+# 忙的时候屋舍分页不收输入 (0x49df88); 画屋舍详情时发现特效已结束 (0x4a07ad → 0x4a3a66(2) = 0) 才真的升级 0x4a35a7:
+#   等级 +1、鬼神阵位置数 +1、+0xa8 换成新等级的 ObjDATA (模型跟着换), 清忙标志。
+const UP_MAX := {4: 3, 5: 3, 6: 3, 7: 3, 9: 5}   # 0x49da7f / 0x49dbc0 的满级检查 (工房没有升级按钮, 只有这里检查)
+const UP_TICKS := 61                              # ACT 8001 动作 1 的总帧数 (AT), 35 帧/秒
+static var _upg := {}   # 进行中的升级 {seq, left 秒}; 同原版全局忙标志, 跨开关天书保留
+
+var up_focus := 0       # [0xea26ec]: 1 = 焦点在「确定升级」
+var up_hover := false   # [0xea2ed4]: 鼠标在「确定升级」按钮上
+
+
+func upgrading() -> bool:
+	return not _upg.is_empty()
+
+
+func _upgrade_button() -> void:
+	var h := _sel_house()
+	if house_level(h) == int(UP_MAX.get(int(h.type), -1)):
+		m._say("等级最高，无法再升级!")
+		Game.play_sound(0x20e)
+		return
+	up_focus = 0
+	up_hover = false
+	mode = "upgrade"
+	Game.play_sound(0x200)
+
+
+func _upgrade_do() -> void:
+	mode = ""
+	var h := _sel_house()
+	if h.is_empty():
+		return
+	var lv := house_level(h)
+	if lv == int(UP_MAX.get(int(h.type), -1)):
+		Game.play_sound(0x20e)
+		return
+	var info: Dictionary = _db.get(str(house_obj(h, lv + 1)), {})
+	var need := [int(info.get("金属", 0)), int(info.get("木材", 0)), int(info.get("煤炭", 0)), int(info.get("金钱", 0))]
+	if State.metal < need[0] or State.wood < need[1] or State.coal < need[2] or State.money < need[3]:
+		m._say("资源不足，无法升级!")
+		Game.play_sound(0x20e)
+		return
+	State.metal -= need[0]
+	State.wood -= need[1]
+	State.coal -= need[2]
+	State.money -= need[3]
+	_upg = {"seq": int(h.seq), "left": UP_TICKS / 35.0}
+	Game.play_sound(0x216)
+
+
+func _upgrade_tick(delta: float) -> void:
+	if not _upg.is_empty() and float(_upg.left) > 0.0:
+		_upg.left = float(_upg.left) - delta
+
+
+## 0x4a07ad → 0x4a35a7 (原版对「当时选中的那幢」生效; 忙时分页不收输入, 选中的就是升级的那幢 —— 这里直接按序号找)
+func _upgrade_apply() -> void:
+	if _upg.is_empty() or float(_upg.left) > 0.0:
+		return
+	for h in State.ts_houses:
+		if int(h.seq) == int(_upg.seq) and int(h.type) >= 4 and int(h.type) <= 10:
+			h.level = house_level(h) + 1
+	_upg = {}
+	_place_models()
+
+
+func _upgrade_key(code: int) -> void:
+	match code:
+		KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
+			if up_focus == 0:
+				up_focus = 1
+				Game.play_sound(0x202)
+			else:
+				_upgrade_do()
+		KEY_ESCAPE, KEY_CTRL:
+			_upgrade_cancel()
+
+
+func _upgrade_cancel() -> void:
+	if up_focus == 1:
+		up_focus = 0
+		return
+	mode = ""
+	up_focus = 0
+	Game.play_sound(0x202)
+
+
+## 「确定升级」按钮 9020 qq 8 / 10 在 (左面板 x+0x188, y+0x134) = (399,375), 判定 x∈[399,444) y∈[375,395)
+func _upgrade_mouse(p: Vector2, clicked: bool) -> void:
+	up_hover = p.x >= 399 and p.x < 444 and p.y >= 375 and p.y < 395
+	if up_hover and clicked:
+		_upgrade_do()
+
+
+## 升级预览 (0x4a0ede; 左面板原点 (7,67), 原版字号 20 / 16 / 14 → 18 / 14 / 12):
+##   「升级预览」(57,82) 色 19; 下一级 ObjDATA 名字 " %s" 居中 (342 − 3·字节数, 110) 色 15, 两边 0144/6、0144/7;
+##   等级 < 5 画下一级等级星 9023 qq 0x2b+等级 (440,127); 图标 qq 0x26 (309,178) +「升级需求」(329,179) 色 14;
+##   资源图标 金钱 / 金属 / 木材 / 煤炭 (327, 201/223/245/267), 数值 "%d" (355, 202/226/248/270), 够 → 色 15, 不够 → 色 16 (0x4a3524);
+##   说明 (下一级 ObjDATA) 在左下; 「确定升级」(329,377) 色 14 + 按钮 (399,375): 焦点或鼠标在上 → qq 10, 否则 qq 8
+func _draw_upgrade() -> void:
+	var hs := State.ts_houses
+	_list_panel("现有屋舍清单", hs.map(func(o): return house_name(o)))
+	_draw_level_icons()
+	if hs.is_empty():
+		return
+	var h := _sel_house()
+	var lv := house_level(h)
+	var info: Dictionary = _db.get(str(house_obj(h, lv + 1)), {})
+	_bold("升级预览", Vector2(57, 82), 18, PAL19)
+	m._img(COMMON % 6, Vector2(297, 110))
+	m._img(COMMON % 7, Vector2(407, 110))
+	var nm := " " + str(info.get("name", TYPES[int(h.type)][0]))
+	_bold(nm, Vector2(342 - 3 * dojo._bytes(nm), 110), 16, PAL15)
+	if lv < 5:
+		m._img(ICON % (13 + lv), Vector2(440, 127))
+	m._img(ICON % 6, Vector2(309, 178))
+	_bold("升级需求", Vector2(329, 179), 14, PAL14)
+	var rows := [["金钱", 4, 201, 202, State.money], ["金属", 0, 223, 226, State.metal],
+		["木材", 1, 245, 248, State.wood], ["煤炭", 2, 267, 270, State.coal]]
+	for r in rows:
+		var need := int(info.get(r[0], 0))
+		m._img(ICON % int(r[1]), Vector2(327, int(r[2])))
+		_bold("%d" % need, Vector2(355, int(r[3])), 12, PAL15 if int(r[4]) >= need else PAL16)
+	wrap_text(str(info.get("desc", "")), Vector2(30, 467), 490)
+	_bold("确定升级", Vector2(329, 377), 14, PAL14)
+	m._img(OKBTN % (8 if up_focus == 1 or up_hover else 9), Vector2(399, 375))
 
 
 ## 0x4a3142: 最后一幢住房不能拆; 拆除不退资源, 占格改回可建, 屋内居民变闲置
@@ -1132,6 +1374,15 @@ func _open(k: int) -> void:
 	if mode == "dojo":   # 工具栏离开道场: 子状态不清 (原版 0x4abf3a / 0x4ab8ab)
 		mode = ""
 		dojo.hide_models()
+	if mode == "rebirth":   # 工具栏离开转生台 (0x4bdecc)
+		mode = ""
+		rebirth.hide_models()
+	if mode == "upgrade":
+		mode = ""
+		up_focus = 0
+	if mode == "gconfig":   # 状态 7 模式 0 点工具栏 (0x4a4de1 → 0x4ae3c4 回状态 1)
+		mode = ""
+		guard.hide_models()
 	if k == 4:
 		_leave()
 		return
@@ -1218,8 +1469,17 @@ func key(code: int) -> bool:
 			if not res.key_config(code):
 				mode = ""
 			return true
+		"gconfig":
+			return guard.key(code)
 		"dojo":
 			return dojo.key(code)
+		"rebirth":
+			return rebirth.key(code)
+		"upgrade":
+			_upgrade_key(code)
+			return true
+	if tab == 3 and upgrading():   # 0x49df88: 升级特效没放完, 屋舍分页不收输入
+		return true
 	if tab == 2:
 		if not res.key_residents(code):
 			if res.sub == 0:
@@ -1296,17 +1556,29 @@ func key(code: int) -> bool:
 func right_click() -> void:
 	if mode == "dojo":
 		dojo.key(KEY_ESCAPE)
+	elif mode == "rebirth":
+		rebirth.right_click()   # 0x4bdb6f 取消键组含 0x101
+	elif mode == "upgrade":
+		_upgrade_cancel()   # 0x49d97b 取消键组含 0x101
+	elif mode == "gconfig":
+		guard.right_click()
 
 
 ## 滚轮: 道场清单 / 法术画面同 PgUp / PgDn
 func wheel(up: bool) -> void:
 	if mode == "dojo":
 		dojo.key(KEY_PAGEUP if up else KEY_PAGEDOWN)
+	elif mode == "rebirth":
+		rebirth.wheel(up)   # 列表控件 0x46659d: 滚轮 = PgUp / PgDn
+	elif mode == "gconfig":
+		guard.wheel(up)
 
 
 func mouse(p: Vector2, clicked: bool) -> bool:
 	if clicked and p.y > 5 and p.y < 35 and mode not in ["confirm", "demolish", "leave"] and not (tab == 2 and res.sub == 4) \
-			and not (mode == "dojo" and dojo.sub in [1, 2]):
+			and not (mode == "dojo" and dojo.sub in [1, 2]) and not (mode == "rebirth" and not rebirth.ask.is_empty()) \
+			and not (mode == "gconfig" and guard.cmode != 0) \
+			and not (mode == "" and tab == 3 and upgrading()):   # 0x49df88: 升级特效期间屋舍分页 (含工具栏) 不收输入; 状态 7 只有模式 0 认工具栏
 		for k in 4:
 			if p.x - _R() > BTN_X[k] and p.x - _R() < BTN_X[k] + 30:
 				if mode == "place":
@@ -1325,8 +1597,17 @@ func mouse(p: Vector2, clicked: bool) -> bool:
 		"config":
 			res.mouse_config(p, clicked)
 			return true
+		"gconfig":
+			guard.mouse(p, clicked)
+			return true
 		"dojo":
 			dojo.mouse(p, clicked)
+			return true
+		"rebirth":
+			rebirth.mouse(p, clicked)
+			return true
+		"upgrade":
+			_upgrade_mouse(p, clicked)
 			return true
 		"confirm", "demolish", "leave":
 			if Rect2(340, 300, 44, 26).has_point(p):
@@ -1338,6 +1619,8 @@ func mouse(p: Vector2, clicked: bool) -> bool:
 				if clicked:
 					_confirm_cancel()
 			return true
+	if tab == 3 and upgrading():   # 0x49df88
+		return true
 	if tab == 2:
 		res.mouse_residents(p, clicked)
 		return clicked

@@ -23,6 +23,23 @@ const ARROW := ["ui/all_sys/0227_000_游标图1/002.png", "ui/all_sys/0227_000_�
 const BAR := "ui/all_sys/0115_000_光棒/000.png"           # ACT 9014 选中光棒
 const FRAME := 1.0 / 35.0
 
+
+## 这部游戏的对白样式 (GameProfiles dialog; 没写的项 = 苍之涛)
+static func st(k: String, def: Variant) -> Variant:
+	return Game.profile.get("dialog", {}).get(k, def)
+
+
+static func skin_path() -> String:
+	return str(st("skin", SKIN))
+
+
+static func palette(i: int) -> Color:
+	var p: Dictionary = st("palette", {})
+	if p.has(i):
+		var c: Array = p[i]
+		return Color8(int(c[0]), int(c[1]), int(c[2]))
+	return PALETTE[i] if i < PALETTE.size() else PALETTE[0]
+
 var field: Node
 var windows := {}                # 角色号 → TalkWindow
 var last_choice := 0
@@ -47,8 +64,9 @@ func _ready() -> void:
 			choice_wait = float(a.substr(14))
 		elif a.begins_with("--choices="):   # 调试: 自动推进时依次选第几个选项 (0 起, 逗号分隔)
 			auto_seq = Array(a.substr(10).split(",")).map(func(x): return int(x))
-	for k in [SKIN, BORDER, BAR] + ARROW:
+	for k in [skin_path(), BAR] + ARROW + ([BORDER] if st("border", true) else []):
 		tex[k] = Game.load_texture(k)
+	tex[SKIN] = tex[skin_path()]   # 别的界面 (主菜单 / 存档 / 战斗) 按 Dialog.SKIN 取: 同一张
 	font = talk_font()
 
 
@@ -77,7 +95,8 @@ static var arrow_player := UiAct.Player.new()
 func _process(delta: float) -> void:
 	if windows.is_empty():
 		return
-	arrow_player.set_state(9019, 16)
+	var aw: Array = st("arrow", [9019, 16])
+	arrow_player.set_state(int(aw[0]), int(aw[1]))
 	arrow_player.battle = is_equal_approx(FieldActor.TICK, UiAct.TICK_BATTLE)
 	arrow_player.advance(delta)
 
@@ -135,6 +154,32 @@ func show_prompt(box: Rect2, text: String) -> void:
 	w.tip_skin = true
 
 
+## 测试用: 代替真实鼠标位置 (界面坐标); null = 读真实鼠标
+static var dbg_mouse: Variant = null
+
+
+## 键盘模式 (Game.kb_mode): 有对话框时按确认键 (0x464ace: 空格 / Enter / 手柄确认 0x108 / 小键盘 Enter 0xa0) 或取消键
+## (0x464b47: Esc / 左右 Ctrl / 手柄取消 0x109) 就置 1 (左键 / 右键不置)。黑龙 0x48bdc8 / 0x48be58 同样, 但确认键没有小键盘 Enter
+## (手柄 A / B 由 Pad 转成空格 / Esc)。只记标志, 不吃掉按键
+func _input(e: InputEvent) -> void:
+	if windows.is_empty() or not (e is InputEventKey) or not e.pressed or e.echo:
+		return
+	var keys := [KEY_SPACE, KEY_ENTER, KEY_ESCAPE, KEY_CTRL]
+	if not State.is_swd4():
+		keys.append(KEY_KP_ENTER)
+	if (e as InputEventKey).keycode in keys:
+		Game.kb_mode = true
+
+
+## 玩家左键: 有选项按钮在等回答时只认点在按钮里 (TalkWindow.on_click), 否则同 advance
+func click() -> bool:
+	for a in windows.keys():
+		var w: TalkWindow = windows[a]
+		if w.on_click():
+			return true
+	return false
+
+
 ## 玩家按确认: 交给第一个接受点击的窗口
 func advance() -> bool:
 	for a in windows.keys():
@@ -178,7 +223,7 @@ static func tip_layout(t: String, c: Vector2) -> Dictionary:
 	var counting := true
 	var glyphs: Array = []
 	var bars: Array = []
-	var col: Color = PALETTE[0]
+	var col: Color = palette(0)
 	var i := 0
 	var x := 0.0
 	var in_btn := false
@@ -195,7 +240,7 @@ static func tip_layout(t: String, c: Vector2) -> Dictionary:
 			if k in ["C", "O", "D", "S"]:
 				if k == "C" and i + 2 < t.length():
 					var d := t[i + 2].to_int()
-					col = PALETTE[d] if d < PALETTE.size() else col
+					col = palette(d) if d < PALETTE.size() else col
 				i += 3
 				continue
 			if k in ["B", "A"]:
@@ -282,7 +327,7 @@ static func draw_nine(ci: CanvasItem, t: Texture2D, r: Rect2, center_tex := fals
 	# 底色从线的中间铺到对边线的中间, 不出框。
 	# 中心格是几乎均匀的暗色 (平均 RGB 17,18,0、alpha 239), 乘 0x96 后直接画实色:
 	# 战斗画面 + 高清贴图下按区域取样这一格会变成透明 (原因未查明), 画实色在所有情况下都一致
-	var fill := Rect2(x - 1.0, y + 4.0, w - 2.0, by + 28.0 - (y + 4.0))
+	var fill := Rect2(x - 1.0 + float(st("center_dx", 0.0)), y + 4.0, w - 2.0 - float(st("center_dx", 0.0)), by + 28.0 - (y + 4.0))
 	if center and fill.size.x > 0 and fill.size.y > 0:   # center = false: 0x465ea4 模式 0, 不画中心块
 		if center_tex:   # 框 2: 中心格是木纹, 拉伸后染 0x96FFFFFF (alpha 150, 0x465aac)
 			ci.draw_texture_rect_region(t, fill, cell.call(3), Color(1, 1, 1, 150 / 255.0))
@@ -327,7 +372,10 @@ func _choose(actor: int, k: int) -> void:
 func item_name(id: int) -> String:
 	if field and field.names.items.has(str(id)):
 		return str(field.names.items[str(id)])
-	return str(id)
+	# 物品名就是 ObjDATA 记录的名字 (names.items 也是从 ObjDATA 导出的); 黑龙提取时没有 objdata.json,
+	# names.items 为空, 改读 battle.json 的同一份记录 (PR #16 反馈: 宝箱只显示编号)
+	var nm := str(Battle.obj(id).get("name", ""))
+	return nm if nm != "" else str(id)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -346,7 +394,7 @@ class TalkWindow:
 	var pos := Vector2.ZERO
 	var target := Vector2.ZERO
 	var wsize := Vector2(510, 120)
-	var inset := Vector2(15, 10)       # 文字内缩 (+0x6c, +0x6e)
+	var inset := Vector2(Dialog.st("inset", [15, 10])[0], Dialog.st("inset", [15, 10])[1])       # 文字内缩 (+0x6c, +0x6e)
 	var tip_skin := false              # 框 2 (ACT 9009), 0x465467 用
 	var grow := 1.0                    # 0x2000 气泡从 40×40 放大到全尺寸
 	var anchor: Variant = null         # 0x40: 世界坐标锚点
@@ -384,8 +432,15 @@ class TalkWindow:
 		for ln in lines:
 			inner_w = maxf(inner_w, _line_width(ln, cw))
 		var lh := 20 + line_gap
-		if flags & 0x2000 and w == 0:
+		if flags & 0x2000 and w == 0 and not (units and _units_over_head()):
 			wsize = Vector2(maxf(inner_w + 30, 60), maxf(lines.size() * lh + 20, 40))
+		elif units and w == 0 and _units_over_head() and lines.size():
+			# 0x48f0b0: 第一行字节数 n (全角 2、半角 1) → 宽 = n/2 × 字宽 + (n 为奇数时 10) + 边距
+			var nb := 0
+			for c in lines[0]:
+				nb += 2 if str(c[0]).unicode_at(0) >= 0x80 else 1
+			var rows2 := h if h > 0 else float(lines.size())
+			wsize = Vector2((nb / 2) * cw + (nb % 2) * 10 + 30, rows2 * lh + (20 if rows2 > 1 else 15))
 		elif units:
 			var cols := w if w > 0 else ceilf(inner_w / cw)
 			var rows := h if h > 0 else float(lines.size())
@@ -421,6 +476,8 @@ class TalkWindow:
 			pos = target
 		if flags & 0x2000:
 			grow = 0.0
+			# 初始化头顶锚点，避免首帧先画在脚本的占位坐标。
+			_follow_head()
 		# [懒人补丁] 带选项的对话框在 800×600 里居中 (宽屏时不再贴左)
 		if not options.is_empty():
 			centered = true
@@ -432,10 +489,10 @@ class TalkWindow:
 	## 文本 → 行 (自动换行), 每个字符带颜色和速度
 	func _layout(text: String, cw: int, w: float, units: bool) -> Array:
 		var lines: Array = [[]]
-		var col: Color = Dialog.PALETTE[0]
+		var col: Color = Dialog.palette(0)
 		var speed := 3
 		var max_w := 1e9
-		if flags & 0x2000 and w == 0:
+		if flags & 0x2000 and w == 0 and not (units and _units_over_head()):
 			max_w = 10 * cw if text.length() > 10 else 1e9
 		elif units and w > 0:
 			max_w = w * cw
@@ -467,7 +524,7 @@ class TalkWindow:
 						num += text[j]
 						j += 1
 					if c == "C" and num != "":
-						col = Dialog.PALETTE[clampi(int(num), 0, Dialog.PALETTE.size() - 1)]
+						col = Dialog.palette(clampi(int(num), 0, Dialog.PALETTE.size() - 1))
 					elif c == "S" and num != "":
 						speed = int(num)
 					i = j
@@ -498,6 +555,11 @@ class TalkWindow:
 			lines.pop_back()
 		return lines
 
+	## 黑龙: 0x4000 时宽高按 0x4000 规则定, 不套头顶小泡的 10 字换行 (见 game_profiles 的 units_over_head; PR #16 反馈:
+	## 问句和选项同一行、句尾带空格的选择题被拆出一个空白页, 选项点了没反应)
+	func _units_over_head() -> bool:
+		return bool(Dialog.st("units_over_head", false))
+
 	func _char_w(ch: String, cw: int) -> float:
 		# ui_re.md §2: 全角前进 20 + 字距, 半角前进 10 + 字距 (以前半角写成全角的一半)
 		return cw if ch.unicode_at(0) >= 0x80 else cw - 10
@@ -521,6 +583,28 @@ class TalkWindow:
 
 	func wants_input() -> bool:
 		return not (flags & 0x1) and (limit <= 0.0 or options.size() > 0)
+
+	## 选项按钮在等回答 (0x465656 只在按钮数 [0xa84ce8] > 0 时跑)
+	func choosing() -> bool:
+		return options.size() > 0 and page_done() and page == pages.size() - 1
+
+	## 鼠标位置 (本窗口坐标): 测试可以设 Dialog.dbg_mouse (界面 800×600 坐标) 代替真实鼠标 (后台窗口的鼠标停在屏幕外)
+	func mouse_local() -> Vector2:
+		return (Dialog.dbg_mouse as Vector2) - position if Dialog.dbg_mouse != null else get_local_mouse_position()
+
+	## 左键 (0x4656bf): 键盘模式 (Game.kb_mode) 时不看鼠标; 否则只有点在按钮矩形里才确认那一项。
+	## 有选项时对话框输入 0x4649cf 在选项没确认时直接返回, 所以点在按钮外 / 键盘模式时什么也不做 (也不翻页), 但吃掉这次点击
+	func on_click() -> bool:
+		if choosing():
+			if not Game.kb_mode:
+				var mp := mouse_local()
+				for k in options.size():
+					if _option_rect(k).has_point(mp):
+						sel = k
+						dlg._choose(actor, k)
+						break
+			return true
+		return on_confirm()
 
 	## 确认键: 先显示完本页, 再翻页 / 关闭; 有选项时确认选项
 	func on_confirm() -> bool:
@@ -548,6 +632,7 @@ class TalkWindow:
 
 	func _process(delta: float) -> void:
 		age += delta
+		_hover()
 		t_frame += delta
 		while t_frame >= Dialog.FRAME and is_inside_tree():
 			t_frame -= Dialog.FRAME
@@ -631,7 +716,7 @@ class TalkWindow:
 	## (这些常量是 640×480 时代留下的, 原样作用在 800×600 上)
 	func _follow_head() -> void:
 		var hp: Vector2
-		if flags & 0x40 and anchor is Vector3:
+		if flags & 0x40 and anchor is Vector3 and dlg.field:
 			hp = dlg.field.screen_pos(anchor)
 		else:
 			var a: Node3D = dlg.field.actor(actor) if dlg.field else null
@@ -650,16 +735,20 @@ class TalkWindow:
 		# 选项按钮输入 0x465656 (逆向确认): 方向键换项 (不循环, 到头也播 0x201); 鼠标进入按钮换项 (换了才播 0x201);
 		# 取消键 (Esc / 左右 Ctrl / 右键) 先播 0x202, 只有全局标志 [0x9f2e90] (Game.cancel_lock) 为 0 时才等于选中第 0 项并确认,
 		# 同时留下「已取消」标记 (Game.cancel_residual); 标志不为 0 时没有别的效果
+		# 键盘模式 Game.kb_mode ([0xafdc4c]): 方向键 / 键盘取消置 1 (键盘确认在 Dialog._input 里置); 置 1 时右键取消不生效 (0x4656d9 在鼠标分支里)
 		if e is InputEventKey and e.pressed and not e.echo:
 			if e.keycode in [KEY_UP, KEY_LEFT]:
 				sel = maxi(sel - 1, 0)
-				Game.play_sound(0x201)
+				Game.play_sound(int(Dialog.st("snd_move", 0x201)))
+				Game.kb_mode = true
 				get_viewport().set_input_as_handled()
 			elif e.keycode in [KEY_DOWN, KEY_RIGHT]:
 				sel = mini(sel + 1, options.size() - 1)
-				Game.play_sound(0x201)
+				Game.play_sound(int(Dialog.st("snd_move", 0x201)))
+				Game.kb_mode = true
 				get_viewport().set_input_as_handled()
 			elif e.keycode in [KEY_ESCAPE, KEY_CTRL]:
+				Game.kb_mode = true
 				_cancel_key()
 				get_viewport().set_input_as_handled()
 		elif e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
@@ -676,23 +765,28 @@ class TalkWindow:
 				dlg._choose(actor, hit)
 			get_viewport().set_input_as_handled()
 		elif e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_RIGHT:
-			_cancel_key()
+			if not Game.kb_mode:
+				_cancel_key()
 			get_viewport().set_input_as_handled()
-		elif e is InputEventMouseMotion:
 
-			var mv: = make_input_local(e) as InputEventMouseMotion
-			_hover_update(mv.position)
-
-	func _hover_update(lp: Vector2) -> void :
-			for k in options.size():
-				if _option_rect(k).has_point(lp) and sel != k:
+	## 鼠标悬停 (0x46567b): 每帧判定, 不是键盘模式时鼠标在哪个按钮矩形里就选哪个 (换了才播 0x201)。
+	## 每帧轮询而不是等移动事件: 鼠标不动停在按钮上时也会选中 (例 用左键翻页翻到选项), 键盘模式时则不会把方向键选的项抢回来
+	func _hover() -> void:
+		if Game.kb_mode or not choosing():
+			return
+		var mp := mouse_local()
+		for k in options.size():
+			if _option_rect(k).has_point(mp):
+				if sel != k:
 					sel = k
-					Game.play_sound(0x201)
+					sel = k
+					Game.play_sound(int(Dialog.st("snd_move", 0x201)))
 					queue_redraw()   # [懒人补丁] 换选中项立即重绘高亮条
+				break
 
 	func _cancel_key() -> void:
-		Game.play_sound(0x202)
-		if Game.cancel_lock == 0:
+		Game.play_sound(int(Dialog.st("snd_cancel", 0x202)))
+		if Game.cancel_lock == int(Dialog.st("cancel_lock_on", 0)):   # 黑龙条件方向相反: [0xa35bb8] == 1 (0x48d6cc), 默认值未确认
 			Game.cancel_residual = true
 			dlg._choose(actor, 0)
 
@@ -714,7 +808,7 @@ class TalkWindow:
 		if flags & 0x2:
 			var a := bg.a    # [懒人补丁] 不再随时间淡入, 直接用窗口色 alpha (原: clampf(age * 35.0 * 10.0 / 255.0, 0.0, bg.a))
 			draw_rect(Rect2(Vector2.ZERO, sz), Color(bg.r, bg.g, bg.b, a))
-			if not (flags & 0x8000) and dlg.tex.get(Dialog.BORDER):
+			if not (flags & 0x8000) and Dialog.st("border", true) and dlg.tex.get(Dialog.BORDER):
 				draw_texture(dlg.tex[Dialog.BORDER], Vector2(3, 3))
 		elif tip_skin:
 			if Dialog._tip_skin == null:
@@ -723,8 +817,18 @@ class TalkWindow:
 		elif not (flags & 0x8000):
 			_nine_at(Rect2(Vector2.ZERO, sz))
 		if caption != "":
-			_nine_at(Rect2(0, -39, caption.length() * 16 + 20, 40))
-			_text_at(Vector2(4, -26 + 14), caption, Dialog.PALETTE[5], 16)
+			if Dialog.st("caption", "nine") == "plate":
+				# 黑龙名牌: ACT 9002 动作 9 (九宫格图的 [64,62,64,31] 区域) 整张拉伸, 染 alpha 150 (0x48f470)
+				var bytes := 0
+				for ch in caption:
+					bytes += 1 if ch.unicode_at(0) < 0x80 else 2
+				var t: Texture2D = dlg.tex.get(Dialog.skin_path())
+				if t:
+					draw_texture_rect_region(t, Rect2(-15, -34, bytes * 9 + 20, 40), Rect2(64, 62, 64, 31), Color(1, 1, 1, 150 / 255.0))
+				_text_at(Vector2(0, -22 + 14), caption, Dialog.palette(5), 16)
+			else:
+				_nine_at(Rect2(0, -39, caption.length() * 16 + 20, 40))
+				_text_at(Vector2(4, -26 + 14), caption, Dialog.palette(5), 16)
 		if options.size() and page_done() and page == pages.size() - 1 and dlg.tex.get(Dialog.BAR):
 			draw_texture_rect(dlg.tex[Dialog.BAR], _option_rect(sel), false, Color(1, 1, 1, 120 / 255.0))
 		var lh := 20 + line_gap
@@ -750,4 +854,4 @@ class TalkWindow:
 		draw_string(dlg.font, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, col)
 
 	func _nine_at(r: Rect2) -> void:
-		Dialog.draw_nine(self, dlg.tex.get(Dialog.SKIN), r)
+		Dialog.draw_nine(self, dlg.tex.get(Dialog.skin_path()), r, Dialog.st("center_tex", false))

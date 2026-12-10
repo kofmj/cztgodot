@@ -587,7 +587,7 @@ func _run_extract(game: String, dir: String, test: bool) -> void:
 	v.add_child(_button_row([["取消", _cancel_extract]]))
 	_open_panel("提取素材", v)
 	if not test:
-		Game.set_setting("paths", "extracted_dir", dir)   # 先记下位置: 中断后下次启动接着用这个目录
+		Game.set_setting(Game.paths_section(), "extracted_dir", dir)   # 先记下位置: 中断后下次启动接着用这个目录
 	_ex_runner = ExtractRunner.new()
 	add_child(_ex_runner)
 	_ex_runner.step.connect(_on_extract_step)
@@ -1109,7 +1109,7 @@ func _on_game_dir_selected(dir: String) -> void:
 	if err != "":
 		_ask_game_dir(err)
 		return
-	Game.set_setting("paths", "game_dir", dir)
+	Game.set_setting(Game.paths_section(), "game_dir", dir)
 	if not Game.data_ready() and Game.extractor_path() != "":
 		_ask_extract()
 		return
@@ -1246,6 +1246,13 @@ func _show_settings() -> void:
 	enb.button_pressed = bool(Game.get_setting("video", "enhance", false))
 	enb.toggled.connect(func(on): Game.set_setting("video", "enhance", on))
 	v.add_child(enb)
+	# 跳过已看过的战斗 CG (同人新增): 只跳 AtkRunner 的 video 步骤 (整段 CG 影片), 人物出招动作照常播
+	var skb := CheckBox.new()
+	skb.text = "跳过已看过的战斗CG（首次仍完整播放）"
+	_brown_check(skb)
+	skb.button_pressed = bool(Game.get_setting("battle", "skip_seen_cg", false))
+	skb.toggled.connect(func(on): Game.set_setting("battle", "skip_seen_cg", on))
+	v.add_child(skb)
 	v.add_child(HSeparator.new())
 	var note := _label(Game.DISCLAIMER, Game.font_body, 12, Color(BROWN, 0.85))
 	note.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY
@@ -1285,6 +1292,7 @@ func _debug_click(kv: PackedStringArray) -> void:
 	Input.warp_mouse(wp)
 	var mm := InputEventMouseMotion.new()
 	mm.position = wp
+	mm.set_meta("syn", true)   # 测试注入 (--park-mouse 时 Game 只认带这个标记的移动)
 	Input.parse_input_event(mm)
 	await get_tree().process_frame
 	for pressed in [true, false]:

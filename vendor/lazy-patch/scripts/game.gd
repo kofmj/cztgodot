@@ -10,6 +10,15 @@ var cancel_lock := 0
 ## 「已取消」标记 [0xa84cf4]: 取消键在标志为 0 时置位; 下一个用 0x46559d 读回答的提示 (商店主提示、存档覆盖、离开游戏…) 会把回答当成 −1 并清掉它
 var cancel_residual := false
 
+## 键盘模式 [0xafdc4c] (黑龙 [0xb3dd34], 逻辑相同): 选项按钮输入 0x465656 (黑龙 0x48d380) 只在它为 0 时才看鼠标
+##   (悬停选中、左键在按钮里确认、右键取消都跳过)。程序启动时为 0, 不存档。
+##   置 1: 选项里按方向键 (0x465725 等)、键盘确认 / 取消选项 (0x465846 / 0x465896, 不是鼠标确认 / 右键时);
+##         有对话框时按确认键 (0x464ace) / 取消键 (0x464b47) 翻页 (Dialog._input)。别的画面 (战斗指令环、菜单) 也会置, 还没接
+##   清 0: 鼠标位置和上一帧快照不同 (对话框 0x464a05、战斗 0x44d1f2、地图 0x47a547 都每帧比) → 这里收到鼠标移动就清;
+##         战斗里另外: 按住左 / 右键就清 (0x44d227, 战斗每帧 0x44cc2b → 0x44d1d1, 在选项输入之后跑) → Battle._process
+var kb_mode := false
+var _park_mouse := OS.get_cmdline_user_args().has("--park-mouse")   # 自动测试: 鼠标只认脚本注入的事件 (见 _input)
+
 ## 0x46559d 的读法: 有「已取消」标记时回答当成 −1 (取消), 并清掉标记
 func take_answer(k: int) -> int:
 	if cancel_residual:
@@ -17,6 +26,8 @@ func take_answer(k: int) -> int:
 		return -1
 	return k
 
+var boot_event := 0         # 标题画面指定: 进地图场景后先跑这个事件 (黑龙「動畫欣賞」事件 10)
+var profile := {}         # 当前这部游戏 (GameProfiles.LIST 里的一项); 启动选择画面还没选时为空
 var game_dir := ""        # 原版安装目录 (Music/ 等)
 var extracted_dir := ""   # tools/ 提取结果 (scenes/ models/ textures/ ...)
 var hd_dir := ""          # 高清素材 (tools/hd_assets.py, Real-ESRGAN ×2 / 4K ×4), 只含图片; GLB 的贴图在 tex/ (hd_textures.gd 换图); 默认为 <extracted_dir>_hd
@@ -24,6 +35,8 @@ var hd := false           # 是否使用高清素材: 命令行 --hd / --sd 优�
 var hd_scale := 2        # 高清素材的放大倍数: 2K 为 2, 4K (tools/hd_assets.py --base) 为 4
 var hd_dirs := {}         # 能用的高清素材 {2: 2K 目录, 4: 4K 目录}; 两个都有时设定里二选一 (video/hd_res)
 var settings := ConfigFile.new()
+## 已看过的战斗 CG 影片 (文件名): 设定「跳过已看过的战斗CG」用。存在 settings.cfg 的 battle/seen_cg (逗号分隔)
+var _seen_cg := {}
 var skill_viewer := false   # 技能观看器 (skill_preview 场景进入): field 按 VIEWER_ARGS 直接开战
 var demo := OS.get_cmdline_user_args().has("--demo")   # 自动演示 (录视频): 标题自动开始, 对白读完自动翻页
 
@@ -42,15 +55,23 @@ var _hd_tex_ext: GLTFDocumentExtension
 
 
 func _ready() -> void:
-	_load_patchver()
+	var cli := OS.get_cmdline_user_args()
+	if (cli.has("--bg") or cli.has("--mute")) and not cli.has("--sound"):   # 后台测试默认静音 (主总线静音, 播放逻辑照常); 要听声音加 --sound
+		AudioServer.set_bus_mute(0, true)
+	_load_patchver()   # [懒人补丁] 补丁器把实际版本写进 res://_cztver.txt, 覆盖下面烘进 pck 的版本号
 	for a in OS.get_cmdline_user_args():   # 调试: --seed=N 固定随机种子 (录开发视频时重现同一场战斗)
 		if a.begins_with("--seed="):
 			seed(int(a.substr(7)))
 	_amd_to_d3d12()   # 要重启时这一帧末尾退出; 下面照常初始化, 免得同一帧里标题画面取不到字体等报错
-	_load_paths()
+	var pid := _startup_profile()
+	if pid != "":
+		_set_profile(pid)
+		_load_paths()
+	# 否则等启动选择画面 (scenes/launcher.tscn) 选好再 use_profile: 两部游戏的素材包都挂在 res://extracted, 只能加载一部
 	_hd_tex_ext = preload("res://scripts/hd_textures.gd").new()
 	GLTFDocument.register_gltf_document_extension(_hd_tex_ext)
 	settings.load(SETTINGS_PATH)
+	_load_seen_cg()
 	for a in OS.get_cmdline_user_args():
 		if a == "--no-auto-quality":
 			_q_off = true
@@ -159,12 +180,25 @@ func ui_vp() -> Vector2:
 	return get_tree().root.get_visible_rect().size
 
 
+## 这部游戏的界面坐标系 (原版分辨率): 苍之涛 800×600, 黑龙 640×480 (SWD4.exe 全部界面坐标按 640×480)
+func ui_w() -> float:
+	return float(profile.get("screen", [800, 600])[0])
+
+
+func ui_h() -> float:
+	return float(profile.get("screen", [800, 600])[1])
+
+
+func ui_size() -> Vector2:
+	return Vector2(ui_w(), ui_h())
+
+
 func ui_dx() -> float:
-	return maxf(0.0, (ui_vp().x - 800.0) * 0.5)
+	return maxf(0.0, (ui_vp().x - ui_w()) * 0.5)
 
 
 func ui_dy() -> float:
-	return maxf(0.0, (ui_vp().y - 600.0) * 0.5)
+	return maxf(0.0, (ui_vp().y - ui_h()) * 0.5)
 
 
 ## 整个可视区 (界面坐标): 宽屏时比 800×600 往两侧多出 dx; 全屏遮罩 / 黑底用
@@ -177,11 +211,13 @@ func draw_wide_sides(ci: CanvasItem, t: Texture2D) -> void:
 	var r := ui_dx()
 	if t == null or r < 0.5:
 		return
-	var w := minf(r, 800.0)
+	var W := ui_w()
+	var H := ui_h()
+	var w := minf(r, W)
 	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2(-1, 1))
-	ci.draw_texture_rect_region(t, Rect2(0, 0, w, 600), Rect2(0, 0, w, 600))
-	ci.draw_set_transform(Vector2(800 + w, 0), 0.0, Vector2(-1, 1))
-	ci.draw_texture_rect_region(t, Rect2(0, 0, w, 600), Rect2(800 - w, 0, w, 600))
+	ci.draw_texture_rect_region(t, Rect2(0, 0, w, H), Rect2(0, 0, w, H))
+	ci.draw_set_transform(Vector2(W + w, 0), 0.0, Vector2(-1, 1))
+	ci.draw_texture_rect_region(t, Rect2(0, 0, w, H), Rect2(W - w, 0, w, H))
 	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
@@ -268,11 +304,11 @@ func _fit_layer(l: CanvasLayer, dx: float, dy: float) -> void:
 				r.offset_right = dx
 				r.offset_top = -dy
 				r.offset_bottom = dy
-		elif r.anchor_right - r.anchor_left < 0.001 and r.has_meta("ui_w") or (absf(r.size.x - 800.0) < 0.5 and absf(r.size.y - 600.0) < 0.5 and absf(r.position.x) < 0.5):
+		elif r.anchor_right - r.anchor_left < 0.001 and r.has_meta("ui_w") or (absf(r.size.x - ui_w()) < 0.5 and absf(r.size.y - ui_h()) < 0.5 and absf(r.position.x) < 0.5):
 			if not r.has_meta("ui_w"):
 				r.set_meta("ui_w", true)
 			var nx := -dx
-			var nw := 800.0 + dx * 2.0
+			var nw := ui_w() + dx * 2.0
 			if absf(r.position.x - nx) > 0.01 or absf(r.size.x - nw) > 0.01:
 				r.position.x = nx
 				r.size.x = nw
@@ -286,16 +322,90 @@ func _sys_font(names: Array) -> SystemFont:
 	return f
 
 
+## ---------------- 几部游戏 (启动时选择) ----------------
+
+## 启动时直接定下来的游戏; 返回 "" = 要显示选择画面 (从正常入口启动、能选的游戏不止一部、命令行没指定)
+func _startup_profile() -> String:
+	var args := OS.get_cmdline_user_args()
+	for a in args:
+		if a.begins_with("--game="):   # 调试 / 测试: 指定游戏, 不显示选择画面
+			return a.substr(7) if not GameProfiles.find(a.substr(7)).is_empty() else GameProfiles.DEFAULT
+	var direct := false   # 命令行直接开某个场景 (测试 / 工具): 不经过选择画面
+	for a in OS.get_cmdline_args():
+		if a.ends_with(".tscn") and not a.ends_with("splash.tscn"):
+			direct = true
+		elif a in ["-s", "--script"]:   # -s 跑测试 / 工具脚本 (SceneTree 脚本, 也不经过选择画面)
+			direct = true
+	if direct:   # 测试 / 工具直接开场景: 没写 --game 就是苍之涛, 不跟着「上次选的游戏」(黑龙开放后, 上次选黑龙会让苍之涛的测试跑进黑龙)
+		return GameProfiles.DEFAULT
+	if GameProfiles.selectable().size() > 1:
+		return ""
+	var last := str(_user_cfg().get_value("launcher", "last_game", GameProfiles.DEFAULT))
+	var p := GameProfiles.find(last)
+	return last if not p.is_empty() and (bool(p.ready) or args.has("--wip-games")) else GameProfiles.DEFAULT
+
+
+func _user_cfg() -> ConfigFile:
+	var c := ConfigFile.new()
+	c.load(SETTINGS_PATH)
+	return c
+
+
+func _set_profile(id: String) -> void:
+	profile = GameProfiles.find(id)
+	if profile.is_empty():
+		profile = GameProfiles.find(GameProfiles.DEFAULT)
+	var sz := Vector2i(int(ui_w()), int(ui_h()))
+	if get_tree().root.content_scale_size != sz:
+		get_tree().root.content_scale_size = sz   # 界面坐标系 = 原版分辨率 (黑龙 640×480); 3D 画面按窗口像素渲染, 不受影响
+
+
+## 选择画面选好游戏: 定下当前游戏、读路径和素材包、重载工坊 mod, 记住这次的选择; 返回该游戏的标题场景
+func use_profile(id: String) -> String:
+	if profile.is_empty():
+		_set_profile(id)
+		_load_paths()
+		Mods.reload()
+		if cursor:   # 原版光标的动作表在素材里, 选好游戏才读得到: 重建
+			cursor.queue_free()
+			cursor = GameCursor.new()
+			add_child(cursor)
+	set_setting("launcher", "last_game", str(profile.id))
+	return str(profile.title_scene)
+
+
+## 启动声明之后去哪: 已经定了游戏 → 它的标题; 还没定 → 选择画面
+func after_splash() -> String:
+	return str(profile.title_scene) if not profile.is_empty() else "res://scenes/launcher.tscn"
+
+
+## 这部游戏自己的用户文件 (存档 / 工坊 / 认识度 ...): 苍之涛在 user:// 根下 (沿用老路径), 别的游戏在 user://<id>/
+func user_path(rel: String) -> String:
+	var sub := str(profile.get("user_sub", ""))
+	return "user://" + (sub + "/" if sub != "" else "") + rel
+
+
+## 当前游戏有没有打开某个系统 (GameProfiles features)
+func has_feature(f: String) -> bool:
+	return f in profile.get("features", [])
+
+
+## 设置里记原版目录 / 提取目录的节 (苍之涛 [paths])
+func paths_section() -> String:
+	return str(profile.get("paths_section", "paths"))
+
+
 func _load_paths() -> void:
 	# 优先级: user://settings.cfg > 项目目录下的 local_paths.cfg (本机开发用, 不分发)
 	var cfg := ConfigFile.new()
+	var sec := paths_section()
 	if cfg.load("res://local_paths.cfg") == OK:
-		game_dir = cfg.get_value("paths", "game_dir", "")
-		extracted_dir = cfg.get_value("paths", "extracted_dir", "")
+		game_dir = cfg.get_value(sec, "game_dir", "")
+		extracted_dir = cfg.get_value(sec, "extracted_dir", "")
 	var user := ConfigFile.new()
 	if user.load(SETTINGS_PATH) == OK:
-		game_dir = user.get_value("paths", "game_dir", game_dir)
-		extracted_dir = user.get_value("paths", "extracted_dir", extracted_dir)
+		game_dir = user.get_value(sec, "game_dir", game_dir)
+		extracted_dir = user.get_value(sec, "extracted_dir", extracted_dir)
 	hd = user.get_value("video", "hd", false) if user.has_section("video") else false
 	var args := OS.get_cmdline_user_args()
 	for a in args:
@@ -303,12 +413,12 @@ func _load_paths() -> void:
 			extracted_dir = a.substr(12)
 	_load_packs(args)
 	if not packs_loaded and extracted_dir == "":   # 发行版 (本机提取): 设置文件丢了也认已提取好的 (只检查, 不建目录)
-		for d in [OS.get_executable_path().get_base_dir().path_join("extracted"), OS.get_user_data_dir().path_join("extracted")]:
+		for d in [OS.get_executable_path().get_base_dir().path_join(extract_name()), OS.get_user_data_dir().path_join(extract_name())]:
 			if extract_complete(d):
 				extracted_dir = d
 				break
 	if not packs_loaded and not hd_from_pack:
-		_local_hd_cfg = cfg.get_value("paths", "hd_dir", "")
+		_local_hd_cfg = cfg.get_value(sec, "hd_dir", "")
 		scan_local_hd()
 	if (packs_loaded or hd_from_pack) and not hd_dirs.is_empty() and not user.has_section_key("video", "hd"):
 		hd = true   # 发行版默认带 2K 包 (用户要求): 玩家没在设定里改过就用高清
@@ -368,7 +478,7 @@ var hd_from_pack := false   # 高清来自发行包 (标清包版或本机提取
 
 
 func _load_packs(args: PackedStringArray) -> void:
-	var dir := OS.get_executable_path().get_base_dir().path_join("packs")
+	var dir := OS.get_executable_path().get_base_dir().path_join(str(profile.get("packs_sub", "packs")))
 	for a in args:
 		if a.begins_with("--packs="):
 			dir = a.substr(8)
@@ -409,9 +519,27 @@ const ORIGINAL_DIRS := ["ACT", "MAP", "Model", "Music", "sound", "Tex", "VIDEO"]
 func check_game_dir(dir: String) -> String:
 	if dir == "" or not DirAccess.dir_exists_absolute(dir):
 		return "还没有选择游戏目录。"
+	if profile.has("original_exe"):   # 别的游戏 (黑龙): 程序文件 + 资源文件夹都要在 (不分大小写, 黑龙原版是 Act / Map / Video); 苍之涛走下面原来的检查
+		return _check_dir_by_profile(dir)
 	var miss := ORIGINAL_DIRS.filter(func(d): return not DirAccess.dir_exists_absolute(dir.path_join(d)))
 	if not miss.is_empty():
 		return "这个目录里缺少 %s 文件夹，请选择《轩辕剑外传·苍之涛》的安装目录。" % "、".join(miss)
+	return ""
+
+
+## GameProfiles 的 original_exe / original_dirs 检查原版目录 (名字不分大小写); 通过返回 ""
+func _check_dir_by_profile(dir: String) -> String:
+	var names := {}
+	for n in DirAccess.get_files_at(dir) + DirAccess.get_directories_at(dir):
+		names[n.to_lower()] = true
+	var miss := []
+	if not names.has(str(profile.original_exe).to_lower()):
+		miss.append(str(profile.original_exe))
+	for d in profile.get("original_dirs", []):
+		if not names.has(str(d).to_lower()):
+			miss.append(str(d))
+	if not miss.is_empty():
+		return "这个目录里缺少 %s，请选择《%s》的安装目录。" % ["、".join(miss), str(profile.name)]
 	return ""
 
 
@@ -423,14 +551,13 @@ func data_ready() -> bool:
 
 
 ## 游戏版本 (自动更新比较 BUILD; tools/release.py 从这里读): 每次发布 BUILD 加 1, VERSION 是给人看的
-
-
-const BUILD_BAKED: = 33
-const VERSION_BAKED: = "0.1.32"
+const BUILD_BAKED: = 40
+const VERSION_BAKED: = "0.1.38"
 var BUILD: = BUILD_BAKED
 var VERSION: = VERSION_BAKED
 
 
+## [懒人补丁] 补丁器写入的 res://_cztver.txt ("版本|构建号") 覆盖烘进 pck 的版本, 自动更新靠它比较 BUILD
 func _load_patchver() -> void :
 	if not FileAccess.file_exists("res://_cztver.txt"):
 		return
@@ -444,7 +571,13 @@ func _load_patchver() -> void :
 
 ## 发行版本机提取 (方案 A): 程序旁边 extractor/czt_extract(.exe) (tools/extractor.py 打包), 第一次启动时从正版目录提取 (title.gd 引导)
 ## 提取规则版本, 和 tools/extractor.py 的 VERSION 一起改: 不同时 (更新过提取工具) 要重新提取
-const EXTRACT_VERSION := 1
+const EXTRACT_VERSION := 2   # 2: 模型去重修复, 提取程序只重做模型相关步骤 (tools/extractor.py PARTIAL)
+
+
+## 当前游戏的提取规则版本 (写在 <提取目录>/.steps/complete / version 里): 苍之涛 = EXTRACT_VERSION;
+## 别的游戏用 GameProfiles 的 extract_version (黑龙 "swd4-<n>", 同 tools/extractor.py 的 VERSION_SWD4), 两部游戏各改各的
+func extract_version() -> String:
+	return str(profile.get("extract_version", EXTRACT_VERSION))
 
 
 ## 提取程序路径; 没有 (开发机、素材包版) 返回 ""。调试: --extractor=路径
@@ -461,7 +594,7 @@ func extractor_path() -> String:
 
 ## 提取到哪: 程序旁边的 extracted/ 能写就用它, 否则 (装在 Program Files 之类) 用户数据目录。会建目录, 只在要开始提取时调用
 func default_extract_dir() -> String:
-	var d := OS.get_executable_path().get_base_dir().path_join("extracted")
+	var d := OS.get_executable_path().get_base_dir().path_join(extract_name())
 	if DirAccess.make_dir_recursive_absolute(d) == OK:
 		var t := d.path_join(".write_test")
 		var f := FileAccess.open(t, FileAccess.WRITE)
@@ -469,13 +602,19 @@ func default_extract_dir() -> String:
 			f.close()
 			DirAccess.remove_absolute(t)
 			return d
-	return OS.get_user_data_dir().path_join("extracted")
+	return OS.get_user_data_dir().path_join(extract_name())
+
+
+## 本机提取的目录名: 苍之涛 extracted (沿用), 别的游戏 extracted_<id>
+func extract_name() -> String:
+	var sub := str(profile.get("user_sub", ""))
+	return "extracted" if sub == "" else "extracted_" + sub
 
 
 ## 提取程序写的完成标记: <dir>/.steps/complete 内容 = 版本
 func extract_complete(dir: String) -> bool:
 	var f := FileAccess.open(dir.path_join(".steps/complete"), FileAccess.READ)
-	return f != null and f.get_as_text().strip_edges() == str(EXTRACT_VERSION)
+	return f != null and f.get_as_text().strip_edges() == extract_version()
 
 
 ## 提取目录的状态: "new" 没提取过 / "partial" 上次没做完 / "old" 版本旧了要重来 / "done"
@@ -485,7 +624,7 @@ func extract_state(dir: String) -> String:
 	var v := FileAccess.open(dir.path_join(".steps/version"), FileAccess.READ)
 	if v == null:
 		return "new"
-	return "partial" if v.get_as_text().strip_edges() == str(EXTRACT_VERSION) else "old"
+	return "partial" if v.get_as_text().strip_edges() == extract_version() else "old"
 
 
 # ---------------- 素材 ----------------
@@ -502,7 +641,7 @@ func fit_video(vp: VideoStreamPlayer, _file := "") -> void:
 			var vsz := Vector2(tex.get_width(), tex.get_height())
 			var box := ui_vp()
 			# 宽屏: 等比放大到铺满可视区 (16:9 视频正好满屏, 视频里自带的黑边被裁掉); 原版 4:3: 按宽度放进 800 宽, 上下居中
-			var size := vsz * maxf(box.x / vsz.x, box.y / vsz.y) if _wide_on else Vector2(800.0, 800.0 * vsz.y / vsz.x)
+			var size := vsz * maxf(box.x / vsz.x, box.y / vsz.y) if _wide_on else Vector2(ui_w(), ui_w() * vsz.y / vsz.x)
 			vp.set_anchors_preset(Control.PRESET_TOP_LEFT)
 			vp.size = size
 			if _wide_on:
@@ -513,7 +652,7 @@ func fit_video(vp: VideoStreamPlayer, _file := "") -> void:
 				# 父节点都从屏幕左上角起 (地图: 不偏移的视频层; 标题: 往两侧补满的黑幕)
 				vp.position = (box - size) * 0.5
 			else:
-				vp.position = Vector2(400, 300) - size * 0.5
+				vp.position = ui_size() * 0.5 - size * 0.5
 			return
 
 
@@ -1028,7 +1167,8 @@ func _voice_stream(key: String) -> AudioStream:
 
 ## 有这句的配音就播 (打断上一句), 返回它的 key; 没有配音返回 ""
 func play_voice(text: String) -> String:
-	if not bool(settings.get_value("audio", "voice_on", true)):
+	# --no-voice: 调试 / 自动通关冒烟不播配音。--auto-advance 会等配音说完 (dialog.gd, 录制用), 有配音包时开场事件 10 每句要等 1–7 秒
+	if not bool(settings.get_value("audio", "voice_on", true)) or OS.get_cmdline_user_args().has("--no-voice"):
 		return ""
 	var key := voice_key(text)
 	var s := _voice_stream(key)
@@ -1106,6 +1246,35 @@ func set_setting(section: String, key: String, value: Variant) -> void:
 	apply_settings()
 
 
+## 已看过的战斗 CG ----------------
+## 只跳过 AtkRunner 里 "video" 步骤播放的整段 CG 影片; 人物出招动作照常播放。
+func _cg_key(file: String) -> String:
+	return file.strip_edges().replace("\\", "/").to_lower()
+
+
+func _load_seen_cg() -> void:
+	_seen_cg.clear()
+	for s in str(settings.get_value("battle", "seen_cg", "")).split(",", false):
+		_seen_cg[s] = true
+
+
+func cg_seen(file: String) -> bool:
+	var k := _cg_key(file)
+	return k != "" and bool(settings.get_value("battle", "skip_seen_cg", false)) and _seen_cg.has(k)
+
+
+func mark_cg_seen(file: String) -> void:
+	var k := _cg_key(file)
+	if k == "" or _seen_cg.has(k):
+		return
+	_seen_cg[k] = true
+	var arr := PackedStringArray()
+	for key in _seen_cg.keys():
+		arr.append(str(key))
+	settings.set_value("battle", "seen_cg", ",".join(arr))
+	settings.save(SETTINGS_PATH)
+
+
 ## 把鼠标移到窗口坐标 p; --bg 后台测试 / 录制时不动玩家真实的鼠标
 func warp_mouse(p: Vector2) -> void:
 	p = ui_warp(p)   # 界面坐标 → 视口坐标 (宽屏时界面居中)
@@ -1118,12 +1287,6 @@ signal fullscreen_changed(on: bool)
 var _win_prev_size: = Vector2i.ZERO
 
 
-func _input(e: InputEvent) -> void :
-	if e is InputEventKey:
-		var k: = e as InputEventKey
-		if k.pressed and not k.echo and k.alt_pressed and k.keycode in [KEY_ENTER, KEY_KP_ENTER]:
-			toggle_fullscreen()
-			get_viewport().set_input_as_handled()
 
 
 func toggle_fullscreen() -> void :
@@ -1202,7 +1365,57 @@ func _exit_tree() -> void:
 	Fx.clear_cache()
 
 
+## 鼠标动了 → 退出键盘模式 (见 kb_mode)。原版每帧比鼠标位置快照 (0x464a05 / 0x44d1f2 / 0x47a547 比 [0xa83d08] 和 [0xa83e30]),
+## 位置来自 DirectInput 鼠标的相对位移累加 (0x40e2e4: GetDeviceState 的 lX / lY 加到输入对象 +0x44 / +0x48, 0x40e1b7 取出),
+## 也就是「实体鼠标真的动了」; 这里用相对位移不为 0 的移动事件 (事件在 _process 之前处理, 同一帧生效, 和原版一样)。
+## --park-mouse (自动测试, 鼠标由脚本注入) 时只认测试注入的事件 (带 meta "syn"), 真实鼠标的移动不算:
+## 12-02 整套 test-figtalk-choice 偶发 kbmotion 失败 (Enter 推进对白后键盘模式被清掉), 游戏和测试本身都没有别的移动事件来源,
+## 只剩真实鼠标 —— 后台窗口在 macOS 上会短暂成为 key 窗口 (启动 / 场景载入完, 实测各 60–170 毫秒, 见 _bg_give_back_focus),
+## key 窗口收得到全局的鼠标移动; 窗口在屏幕右下角还露出一条 1 像素。没法在不动真实鼠标的前提下复现, 属推断
+## 两个来源合并: [懒人补丁] Alt+Enter 全屏切换 + 上游 0.1.38 的「鼠标动了就退出键盘模式」
+func _input(e: InputEvent) -> void:
+	# [懒人补丁] Alt+Enter 切换全屏 (原版没有)
+	if e is InputEventKey:
+		var k: = e as InputEventKey
+		if k.pressed and not k.echo and k.alt_pressed and k.keycode in [KEY_ENTER, KEY_KP_ENTER]:
+			toggle_fullscreen()
+			get_viewport().set_input_as_handled()
+			return
+	if e is InputEventMouseMotion and (e as InputEventMouseMotion).relative != Vector2.ZERO:
+		if _park_mouse and not e.has_meta("syn"):
+			if kb_mode and OS.get_cmdline_user_args().has("--trace-kb"):
+				print("KBDIAG ignore-real t=%.3f rel=%s" % [Time.get_ticks_msec() / 1000.0, (e as InputEventMouseMotion).relative])
+			return
+		if kb_mode and OS.get_cmdline_user_args().has("--trace-kb"):
+			var m := e as InputEventMouseMotion
+			print("KBDIAG clear t=%.3f rel=%s pos=%s syn=%s focus=%s" % [Time.get_ticks_msec() / 1000.0, m.relative, m.position, m.has_meta("syn"), str(get_window().has_focus())])
+		kb_mode = false
+
+
+# ---------------- 后台测试 (--bg) 不抢键盘 ----------------
+## macOS 上 Godot 启动时、以及主场景载入完第一次进主循环时会把自己设成前台 App, 主窗口成为 key 窗口
+## (运行时设 unfocusable / WINDOW_FLAG_NO_FOCUS 挡不住第二次)。玩家这时在别的程序里打字, 按键就进了测试窗口:
+## 12-02 test-figtalk-choice kbmotion:1:item 整套跑时选项被「回答」成第 0 项, 就是真实按键漏进来了 (单独跑都过)。
+## 所以 --bg 时一变成前台就把前台还给之前那个程序 (lsappinfo 取前后顺序, open -b 激活; 不需要「辅助功能 / 自动化」权限)。
+## (按 device 过滤真实输入不行: 脚本 new 出来的 InputEventKey / MouseButton 默认 device 就是 DEVICE_ID_KEYBOARD / MOUSE, 和真实的分不开)
+func _bg_give_back_focus() -> void:
+	if OS.get_name() != "macOS" or not OS.get_cmdline_user_args().has("--bg") or DisplayServer.get_name() == "headless":
+		return
+	var me := OS.get_process_id()
+	var sh := "for a in $(lsappinfo visibleProcessList | grep -oE 'ASN:0x[0-9a-f]+-0x[0-9a-f]+'); do " \
+		+ "p=$(lsappinfo info -only pid \"$a\" | grep -oE '[0-9]+$'); [ \"$p\" = %d ] && continue; " % me \
+		+ "b=$(lsappinfo info -only bundleid \"$a\" | sed -E 's/.*=\"?([^\"]*)\"?$/\\1/'); " \
+		+ "[ -n \"$b\" ] && [ \"$b\" != NULL ] && open -b \"$b\"; break; done"
+	OS.create_process("/bin/sh", ["-c", sh])
+
+
 func _notification(what: int) -> void:   # 调试: 自动测试时记录非正常退出的来源
+	if what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		if OS.get_cmdline_user_args().has("--trace-kb"):
+			print("KBDIAG focus_in t=%.3f" % (Time.get_ticks_msec() / 1000.0))
+		_bg_give_back_focus()
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and OS.get_cmdline_user_args().has("--trace-kb"):
+		print("KBDIAG focus_out t=%.3f" % (Time.get_ticks_msec() / 1000.0))
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		print("AP QUIT via window close request")
 	elif what == NOTIFICATION_CRASH:
