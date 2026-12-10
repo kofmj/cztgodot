@@ -734,9 +734,10 @@ func _draw_botbar(ci: Control) -> void:
 		help = "Space 标记 · T 切模式 · Esc 关闭" if not _auto else "T 切模式 · Esc 关闭"
 		note = "滚轮翻页 · ↑↓换段 · ←→/点击看图 · 关后记位" if not _auto else "滚轮翻页 · ↑↓换段 · ←→/点击看图 · 关后记位"
 	var help_maxw := W - TOC_W - PAD - 208 - 12
-	_text(Game.font_body, _clip(help, Game.font_body, 12, help_maxw), Vector2(bx + 208, by + 18), 12, DIM_COL)
+	# 两行都上提 2px: 底栏下沿 = 面板边框, 原来第二行基线贴着边框, 字底被边框线切掉
+	_text(Game.font_body, _clip(help, Game.font_body, 12, help_maxw), Vector2(bx + 208, by + 16), 12, DIM_COL)
 	_text(Game.font_body, _clip(note, Game.font_body, 12, help_maxw),
-		Vector2(bx + 208, by + 34), 12, Color(DIM_COL, 0.75))
+		Vector2(bx + 208, by + 31), 12, Color(DIM_COL, 0.75))
 
 
 func _text(f: Font, s: String, at: Vector2, size: int, col: Color) -> void:
