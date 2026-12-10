@@ -12,6 +12,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gameid  # noqa: E402
 from act import ACT_FILES, read_index  # noqa: E402
 from mapsdat import MapsDat  # noqa: E402
 from scene_anim import _action_ops  # noqa: E402
@@ -20,6 +21,7 @@ TSW = ['all_char', 'all_item', 'all_magic', 'all_sys', 'all_map1', 'all_map2']
 
 
 def main(game, ext):
+    kind = gameid.detect(game)
     acts = {k: open(os.path.join(game, 'ACT', ACT_FILES[k]), 'rb').read() for k in (4, 5)}
     ui = json.load(open(os.path.join(ext, 'ui', 'index.json'), encoding='utf-8'))
     dirs = {t: {e['index']: e for e in ui[t]} for t in ui}
@@ -34,7 +36,8 @@ def main(game, ext):
         off, _ = read_index(acts[act // 3000])[act % 3000]
         cnt = struct.unpack_from('<H', acts[act // 3000], off)[0]
         floors = {}
-        for q in range(1, cnt):
+        # 黑龙没有楼层: 永远取动作 1 (SWD4.exe 0x491613 直接 push 1, 0x492ed0 只有这一个调用者)
+        for q in (range(1, min(cnt, 2)) if kind == 'swd4' else range(1, cnt)):
             ops = _action_ops(acts, act, q)
             fr = [x[1][0] for x in ops if x[0] == 'FR']
             if len(fr) != 1:

@@ -56,7 +56,7 @@ func set_visible(v: bool) -> void:
 		_view.visible = v
 
 
-## models: [[ACT, 脚底 x, 脚底 y, 参考像素高, (可选) 原版绘制角度], …]; 和当前一样就不重建
+## models: [[ACT, 脚底 x, 脚底 y, 参考像素高, (可选) 原版绘制角度, (可选) 动作表], …]; 和当前一样就不重建
 ## 角度: 天书 UI 画模型 0x495177 的最后一个参数; 居民页是 359 (= 面向镜头), 换算同 FieldActor.set_facing (Godot 旋转 = −角度 + 常数)
 func set_models(models: Array) -> void:
 	if str(models) == str(_models.map(func(e): return e[5])):
@@ -72,9 +72,13 @@ func set_models(models: Array) -> void:
 			a = FieldActor.new()
 			_vp.add_child(a)
 			a.setup(field, act, act)
-			for q in [0x32, 80, 0]:
-				if a.has_pose(q):
-					a.play(q, true)
+			# md[5] (可选): 只播这些动作, 都没有就不显示 (转生台 0x4be464 固定动作 80, 0x41d1e3 取不到帧就不画)
+			var poses: Array = md[5] if md.size() > 5 else [0x32, 80, 0]
+			a.visible = md.size() <= 5
+			for q in poses:
+				if a.has_pose(int(q)):
+					a.play(int(q), true)
+					a.visible = true
 					break
 			a.position = Vector3((float(md[1]) - 400.0) * 0.01, (300.0 - float(md[2])) * 0.01, 0)
 			a.scale = Vector3.ONE * (float(md[3]) / 170.0)   # 模型 1 单位 = 0.01 米, 身高 170 的人形正好 md[3] 像素

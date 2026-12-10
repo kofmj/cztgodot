@@ -15,6 +15,8 @@ godot/scripts/cnb_read_key.gd.uid
 godot/data/dojo_need.json
 # 按 ACT 换贴图表 (原版 MAPS.DAT 数据, make tex-swaps 生成, 只打进发行包)
 godot/data/tex_swaps.json
+# 天书转生台召唤清单 (原版 MAPS.DAT 第 14 段, make rebirth-data 生成, 只打进发行包)
+godot/data/ts_rebirth.json
 
 # ---- 绝不公开: 原版素材及其派生物 ----
 /extracted/
@@ -22,6 +24,9 @@ godot/data/tex_swaps.json
 /extracted_4k/
 /extracted_hdvideo/
 /extracted_voice/
+/extracted_swd4/
+/extracted_swd4_hd/
+/extracted_swd4_4k/
 /out/
 *.pck
 *.ogv
@@ -33,6 +38,7 @@ godot/data/tex_swaps.json
 /mod/
 /mods/bear-gift/
 /mods/m9-model/
+/mods/swd4-m9-model/
 
 # ---- 本机 / 内部 ----
 /development.md
@@ -46,3 +52,6 @@ __pycache__/
 
 # 第三方模型 (由 tools/ncnn2onnx.py 生成, 随高清放大程序包分发, 不进仓库)
 *.onnx
+
+# 测试 / 录制临时写的启动配置
+godot/override.cfg

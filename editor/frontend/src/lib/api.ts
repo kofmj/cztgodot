@@ -1,6 +1,6 @@
 // Go 后端接口 (wailsjs 生成的绑定) 的类型化封装: 参数 / 返回值用 types.ts 的普通对象
 import * as Go from "../../wailsjs/go/main/App"
-import type { GameMember, GameNewGame, GameSkill, Snapshot, Chapter, EventInfo, Names, Opcode, CustomModel, GameBattlefield, GameItem, GameMonster, Issue, MapDetail, MapInfo, Manifest, Model, Project, Status } from "./types"
+import type { GameMember, GameNewGame, GameSkill, Snapshot, Chapter, EventInfo, Names, Opcode, CustomModel, GameBattlefield, GameItem, GameMonster, Issue, MapDetail, MapInfo, Manifest, Model, Project, RawFile, Status } from "./types"
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const P = (p: Project) => p as any
@@ -8,6 +8,9 @@ const P = (p: Project) => p as any
 export const api = {
   status: () => Go.GetStatus() as Promise<Status>,
   chooseGameRoot: () => Go.ChooseGameRoot(),
+  setGame: (id: string) => Go.SetGame(id),
+  listProjectFiles: (p: Project) => Go.ListProjectFiles(P(p)) as unknown as Promise<RawFile[]>,
+  revealDir: (dir: string) => Go.RevealDir(dir),
   listMaps: () => Go.ListMaps() as Promise<MapInfo[]>,
   getMap: (id: number) => Go.GetMap(id) as unknown as Promise<MapDetail>,
   listModels: () => Go.ListModels() as Promise<Model[]>,

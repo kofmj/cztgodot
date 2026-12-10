@@ -101,6 +101,7 @@ type Model struct {
 
 type Store struct {
 	Extracted    string
+	Game         string // 哪部游戏的数据: "czt" 苍之涛 / "swd4" 黑龙 (黑龙只开放地图 / 事件浏览, 见 SWD4Chapters)
 	maps         map[string]rawMap
 	people       map[string]string
 	items        map[string]string
@@ -121,9 +122,14 @@ type Store struct {
 	mu           sync.Mutex
 }
 
-// Open 读 <extracted>/game 下的数据
+// Open 读 <extracted>/game 下的数据 (苍之涛)
 func Open(extracted string) (*Store, error) {
-	s := &Store{Extracted: extracted, coll: map[string]*collision{}}
+	return OpenGame(extracted, "czt")
+}
+
+// OpenGame: 按游戏读数据 (game = "czt" / "swd4"; 两部游戏的 maps.json / names.json / events 结构相同)
+func OpenGame(extracted, game string) (*Store, error) {
+	s := &Store{Extracted: extracted, Game: game, coll: map[string]*collision{}}
 	if err := readJSON(filepath.Join(extracted, "game", "maps.json"), &s.maps); err != nil {
 		return nil, fmt.Errorf("读不到地图数据: %w", err)
 	}

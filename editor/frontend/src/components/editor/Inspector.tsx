@@ -24,6 +24,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { PencilIcon, Trash2Icon, UserIcon, FlagIcon, PackageOpenIcon, BoxIcon, TriangleAlertIcon, FileUpIcon } from "lucide-react"
 import { Spinner } from "@/components/ui/spinner"
 import type { MapDetail, CustomModel, Model, Project, Selection, NPC, Flag, Manifest } from "@/lib/types"
+import { GAME_NAMES, gameOf } from "@/lib/types"
 
 type Props = {
   project: Project
@@ -73,10 +74,15 @@ function ConfirmDelete({ what, onConfirm }: { what: string; onConfirm: () => voi
   )
 }
 
-function ManifestForm({ m, onChange }: { m: Manifest; onChange: (m: Manifest) => void }) {
+export function ManifestForm({ m, onChange }: { m: Manifest; onChange: (m: Manifest) => void }) {
   return (
     <Section icon={<PackageOpenIcon className="size-4" />} title="mod 信息">
       <FieldGroup>
+        <Field>
+          <FieldLabel>适用游戏</FieldLabel>
+          <p className="text-sm">{GAME_NAMES[gameOf(m)]}</p>
+          <FieldDescription>新建方案时选定，不能改（数据格式和编号都按这部游戏）。</FieldDescription>
+        </Field>
         <Field>
           <FieldLabel htmlFor="mid">ID</FieldLabel>
           <Input id="mid" value={m.id} onChange={(e) => onChange({ ...m, id: e.target.value })} />

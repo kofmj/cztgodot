@@ -273,6 +273,31 @@ def cmd_publish(a):
     print('发布完成 build %d (%s)' % (build, ver))
 
 
+def cmd_notice(a):
+    """只重发公告: 沿用线上清单 (包、版本不变), 换公告内容和 id (游戏每个 id 只弹一次), 重新签名推送"""
+    write, read = cnb_token('swd-publish'), cnb_token('swd-read')
+    prev = previous_manifest(read)
+    if not prev:
+        sys.exit('线上还没有清单')
+    text = a.notice or (open(a.notice_file, encoding='utf-8').read().strip() if a.notice_file else '')
+    if not text:
+        sys.exit('需要 --notice 或 --notice-file')
+    if not a.notice_id or a.notice_id == str(prev.get('notice', {}).get('id', '')):
+        sys.exit('--notice-id 要和线上的不同 (线上: %s), 否则已经看过的玩家不会再弹' % prev.get('notice', {}).get('id', ''))
+    prev['notice'] = {'id': a.notice_id, 'title': a.notice_title, 'text': text}
+    m = json.dumps(prev, ensure_ascii=False, indent=1, sort_keys=True).encode('utf-8')
+    sig = sign(m, a.key)
+    with tempfile.TemporaryDirectory() as t:
+        repo = Repo(write, t)
+        repo.write(MANIFEST_PATH, m)
+        repo.write(MANIFEST_PATH + '.sig', sig)
+        repo.commit_push([MANIFEST_PATH, MANIFEST_PATH + '.sig'], '重发公告 build %s (%s)' % (prev.get('build'), a.notice_id))
+    raw = '%s/%s/-/git/raw/main/%s' % (API, REPO, MANIFEST_PATH)
+    if game_get(raw, read) != m or game_get(raw + '.sig', read) != sig:
+        sys.exit('读回来的清单和刚推的不一样 (可能有缓存, 稍后再查)')
+    print('公告已重发 build %s, id %s' % (prev.get('build'), a.notice_id))
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -289,13 +314,19 @@ def main():
         p.add_argument('--notice-title', default='公告')
         p.add_argument('--notice-id', default='')
         p.add_argument('--page', default='', help='手动下载页 (装在没有写入权限的目录时给玩家看)')
+    np_ = sub.add_parser('notice', help='只重发公告 (包和版本不变)')
+    np_.add_argument('--key', default=os.path.expanduser('~/.config/czt-pod/author.pem'))
+    np_.add_argument('--notice', default='')
+    np_.add_argument('--notice-file', default='')
+    np_.add_argument('--notice-title', default='公告')
+    np_.add_argument('--notice-id', required=True)
     lp = sub.choices['local']
     lp.add_argument('--serve', required=True)
     lp.add_argument('--base-url', required=True)
     lp.add_argument('--dl-base', default='')
     lp.add_argument('--build', type=int, default=0, help='测试用: 覆盖 game.gd 的 BUILD')
     a = ap.parse_args()
-    cmd_local(a) if a.cmd == 'local' else cmd_publish(a)
+    {'local': cmd_local, 'publish': cmd_publish, 'notice': cmd_notice}[a.cmd](a)
 
 
 if __name__ == '__main__':

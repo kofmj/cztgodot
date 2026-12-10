@@ -1,0 +1,8 @@
+{
+  "id": "kp.swd4-m10-encounter",
+  "name": "山贼蝙蝠出没（黑龙测试）",
+  "version": "0.1.0",
+  "author": "kp",
+  "target": "swd4",
+  "description": "黑龙 M10 测试：墨丘大地图遇敌出现山贼蝙蝠，打倒两只后找洛阳城的猎户领赏。"
+}

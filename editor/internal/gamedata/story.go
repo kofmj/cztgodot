@@ -234,7 +234,10 @@ func (s *Store) Opcodes() (map[string]Opcode, error) {
 	}
 	var raw map[string]Opcode
 	if err := readJSON(filepath.Join(s.Extracted, "scripts", "opcodes.json"), &raw); err != nil {
-		return nil, fmt.Errorf("读不到指令表: %w", err)
+		if s.Game != "swd4" {
+			return nil, fmt.Errorf("读不到指令表: %w", err)
+		}
+		raw = s.opcodesFromEvents() // 黑龙玩家本机提取不导出 scripts/: 退回「原版事件里出现过的指令」(没有操作数说明)
 	}
 	out := map[string]Opcode{}
 	for code, o := range raw {
@@ -254,10 +257,16 @@ func (s *Store) Event(id int) (*EventInfo, error) {
 	defer s.mu.Unlock()
 	ix, err := s.index()
 	if err != nil {
+		if s.Game == "swd4" {
+			return s.eventFromFiles(id) // 黑龙玩家本机提取没有 events_index.json: 直接在事件文件里找
+		}
 		return nil, err
 	}
 	r, ok := ix.Events[strconv.Itoa(id)]
 	if !ok {
+		if s.Game == "swd4" {
+			return s.eventFromFiles(id)
+		}
 		return nil, fmt.Errorf("没有事件 %d", id)
 	}
 	name := strings.TrimSuffix(strings.ToLower(r.File), ".gll") + ".json"
@@ -463,4 +472,128 @@ func (s *Store) eventKind(eid int) string {
 		return "talk"
 	}
 	return "other"
+}
+
+// ---------------- 黑龙 (只读浏览; 剧情快照 / 任务分组是苍之涛专用, 黑龙不做) ----------------
+
+// eventFiles: game/events/*.json 文件名 (排好序)
+func (s *Store) eventFileNames() []string {
+	files, _ := filepath.Glob(filepath.Join(s.Extracted, "game", "events", "*.json"))
+	sort.Strings(files)
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		out = append(out, filepath.Base(f))
+	}
+	return out
+}
+
+func (s *Store) evFile(name string) *eventFile {
+	if s.evFiles == nil {
+		s.evFiles = map[string]*eventFile{}
+	}
+	ef := s.evFiles[name]
+	if ef == nil {
+		ef = &eventFile{}
+		if readJSON(filepath.Join(s.Extracted, "game", "events", name), ef) != nil {
+			return nil
+		}
+		s.evFiles[name] = ef
+	}
+	return ef
+}
+
+// eventFromFiles: 没有事件索引时, 在事件文件里找这个事件的代码
+func (s *Store) eventFromFiles(id int) (*EventInfo, error) {
+	for _, name := range s.eventFileNames() {
+		ef := s.evFile(name)
+		if ef == nil {
+			continue
+		}
+		if key, ok := ef.Events[strconv.Itoa(id)]; ok {
+			return &EventInfo{ID: id, File: strings.TrimSuffix(name, ".json") + ".gll", Code: ef.Codes[key]}, nil
+		}
+	}
+	return nil, fmt.Errorf("没有事件 %d", id)
+}
+
+// opcodesFromEvents: 原版事件代码里出现过的指令名 (没有 scripts/opcodes.json 时的退路)
+func (s *Store) opcodesFromEvents() map[string]Opcode {
+	out := map[string]Opcode{}
+	for _, name := range s.eventFileNames() {
+		ef := s.evFile(name)
+		if ef == nil {
+			continue
+		}
+		for _, code := range ef.Codes {
+			for _, ins := range code {
+				if len(ins) < 2 {
+					continue
+				}
+				n, _ := ins[1].(string)
+				if n == "" {
+					continue
+				}
+				o := out[n]
+				o.Name, o.Status, o.Note = n, "C", "原版事件里出现过的指令（本机没有指令说明表）"
+				o.Count++
+				out[n] = o
+			}
+		}
+	}
+	return out
+}
+
+var swd4FileTitle = map[string]string{
+	"talks1-1": "事件 1–500", "talks1-2": "事件 501–1000", "talks1-3": "事件 1001–1500",
+	"talks1-4": "事件 1501–2000", "talks2": "事件 2001–5000（NPC 对话等）", "talks3": "事件 5001 起（调查点 / 机关等）",
+}
+
+// SWD4Chapters: 黑龙原版事件按事件文件分组列出 (没有剧情快照, 不分章节 / 任务); 地点取事件索引的触发位置 (有的话)
+func (s *Store) SWD4Chapters() ([]Chapter, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.chapters != nil {
+		return s.chapters, nil
+	}
+	ix, _ := s.index()
+	out := []Chapter{}
+	for _, name := range s.eventFileNames() {
+		ef := s.evFile(name)
+		if ef == nil {
+			continue
+		}
+		base := strings.TrimSuffix(name, ".json")
+		ids := make([]int, 0, len(ef.Events))
+		for k := range ef.Events {
+			if n, err := strconv.Atoi(k); err == nil {
+				ids = append(ids, n)
+			}
+		}
+		sort.Ints(ids)
+		c := Chapter{Key: base, Group: "事件", Title: base, Sub: swd4FileTitle[base]}
+		for _, id := range ids {
+			e := StoryEvent{ID: id, Reached: true, First: s.firstLine(base+".gll", id)}
+			if ix != nil {
+				if r, ok := ix.Events[strconv.Itoa(id)]; ok {
+					for _, t := range r.Triggers {
+						if e.Map == "" {
+							e.Map, e.MapID = t.Map, t.MapID
+						}
+						if t.Name != "" && e.Name == "" {
+							e.Name = t.Name
+						}
+					}
+					if len(r.Lines) > 0 {
+						e.Talk = len(r.Lines)
+					}
+				}
+			}
+			c.Events = append(c.Events, e)
+		}
+		if len(c.Events) > 0 {
+			out = append(out, c)
+		}
+	}
+	s.chapters = out
+	return out, nil
 }

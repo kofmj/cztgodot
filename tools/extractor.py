@@ -1,6 +1,7 @@
 """发行版的素材提取程序 (PyInstaller 打包成单个可执行文件, 游戏首次启动时调用; 不分发任何原版素材)
 
-用法: extractor --game <正版安装目录> --out <提取目录> [--only 步骤,...] [--force]
+用法: extractor --game <正版安装目录> --out <提取目录> [--only 步骤,...] [--force] [--expect czt|swd4]
+      (正版目录里有 SWD4.exe 时按《轩辕剑肆·黑龙》提取: STEPS_SWD4, 版本 'swd4-<VERSION_SWD4>'; 否则按苍之涛: STEPS, VERSION)
       extractor --selftest      (只检查打包是否完整: 导入全部工具模块、找 masks.bin / ffmpeg)
       extractor --apply-update <zip> --sha256 <hex> --target <安装目录> --wait-pid <pid> --relaunch <czt.exe>
                                 (自动更新: 等游戏退出后替换文件再启动游戏, 见 tools/apply_update.py)
@@ -31,7 +32,11 @@ import sys
 import time
 import traceback
 
-VERSION = 1
+VERSION = 2
+# 版本升级时只需重做的步骤: {旧版本: (要重做的步骤, 要清掉的输出)}; 不在表里的旧版本整个重来。
+# 2: ply2gltf 去重改成连骨骼段号一起比 (以前不同段上局部几何相同的部件被当成重复删掉, 256 个 PLY 共 15100 个面),
+#    用到 ply2gltf.export 的步骤 (战斗标记模型 / 游戏数据里的手持物与脸 / 角色模型 / 技能特效) 重做, 其余保留
+PARTIAL = {'1': (['models', 'preview', 'game', 'actors', 'effects'], ['models', 'preview', 'game', 'effects'])}
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -179,6 +184,124 @@ STEPS = [
     ('video', '过场动画', step_video),
 ]
 
+# ---------------- 《轩辕剑肆·黑龙舞兮云飞扬》(SWD4.exe; gameid.detect 认出来时走这一套) ----------------
+# 只做黑龙运行时要读的 (godot/scripts 逐处核对) 和后面步骤要用的中间结果:
+#   ui/ (含 acts.json)、text/ (swd4/menu_jizai_swd4.gd 读 text/gll/*.json; export_game / export_battle 也要)、scenes/、game/、
+#   models/ (ui/acts.json 引用的 3D 界面模型: 标题竹简 SYS00019 / 00020、选目标标记 SYS00017 …)、effects/、audio/、video/
+# 苍之涛专有、黑龙不做的: title (标题按钮字形是苍之涛的字)、stats / preview (extract_stats 只认苍之涛 ObjDATA; 黑龙数值在 battle.json)、
+#   scripts / scene_map / levels (运行时不读, 黑龙后面的步骤也不用)、export_records / export_tianshu (苍之涛的记载 / 天书; 黑龙用下面三个 export_swd4_*)
+# 黑龙自己的提取规则版本: 写进 .steps/version / complete 的是 'swd4-<n>' (和苍之涛的整数不会相同, 游戏按 GameProfiles 的 extract_version 判断);
+#   改黑龙的步骤只加这个, 苍之涛的 VERSION 不动 (苍之涛玩家不用重新提取)
+VERSION_SWD4 = 4   # 2 = ATK 0x06 / 0x07 按粒子系统导出 (墨家拳拳影 3024、普攻火花 3000 等), 招式引用的粒子和外观一起导出
+#                    3 = 敌人死亡爆炸粒子 3007 / 3008 (0x456ae4, swd4/battle_swd4.gd _death_fx)
+#                    4 = 事件 7980–8000 (Talks3 上限以前按苍之涛写死 7979): 天书茅屋、墨家大寨→无名山丘迷宫的入口事件
+# 黑龙旧版本只重做的步骤 (同 PARTIAL): swd4-2 → 特效 + 游戏数据, swd4-3 → 游戏数据
+PARTIAL_SWD4 = {'swd4-2': (['effects', 'game'], ['effects']), 'swd4-3': (['game'], [])}   # swd4-3 → 只重跑游戏数据 (覆盖写事件 JSON, 不删目录)
+
+
+def _ci(root, *parts):
+    """原版目录里的路径, 不分大小写 (黑龙是 Act / Video / ObjData.GLL, 苍之涛是 ACT / VIDEO / ObjDATA.GLL; Windows 本来就不分)"""
+    p = root
+    for x in parts:
+        q = os.path.join(p, x)
+        if not os.path.exists(q) and os.path.isdir(p):
+            q = next((os.path.join(p, n) for n in os.listdir(p) if n.lower() == x.lower()), q)
+        p = q
+    return p
+
+
+def s4_game(g, o):
+    _mod('export_game').main(g, o)
+    _mod('export_battle').main(g, o)        # 黑龙分支 main_swd4 (objdata_swd4 / level_swd4)
+    _mod('game_lists').main(o)              # 黑龙分支 main_swd4: 只写 actors_needed.txt
+    _mod('export_minimap').main(g, o)       # 用 ui/index.json
+    _mod('export_swd4_prodlist', g, o).main()   # game/sw4_prodlist.json (天书生产清单, MAPS.DAT 段 10–13)
+    _mod('export_swd4_tianshu_objs', _ci(g, 'ObjData.GLL'), os.path.join(o, 'game', 'tianshu_objs.json')).main()   # 天书设施记录 9901–9929
+    races = _mod('export_swd4_ts_races').races(_ci(g, 'MAPS.DAT'))   # 种族名 (MAPS.DAT 段 8), 同 export_swd4_ts_races.py 命令行的输出
+    with open(os.path.join(o, 'game', 'ts4_races.json'), 'w', encoding='utf-8') as f:
+        import json
+        json.dump(races, f, ensure_ascii=False, indent=1)
+
+
+def s4_actors(g, o):
+    step_actors(g, o)   # 角色模型 (actors_needed.txt) → 手持物 → 表情 → 界面 ACT (acts.json, 黑龙 3D 帧带 model)
+    # 按 ACT 换贴图 (MAPS.DAT 第 19 段) 跟提取结果走 (GameProfiles tex_swaps_file); 要 faces.json、ui/acts.json 和 game/actors
+    _mod('export_tex_swaps').main(g, o, os.path.join(o, 'game', 'tex_swaps.json'))
+
+
+def s4_models(g, o):
+    # 界面 ACT 的 3D 帧引用的模型 (export_ui_acts 黑龙分支写的 {"model": "models/<类>/<PLY>.glb"}), 每个按自己的 PLY 单独导出
+    import json
+    acts = json.load(open(os.path.join(o, 'ui', 'acts.json'), encoding='utf-8'))
+    need = set()
+    for qs in acts.values():
+        for e in qs.values():
+            for fr in e.get('frames', []):
+                if len(fr) > 5 and isinstance(fr[5], dict) and fr[5].get('model'):
+                    need.add(fr[5]['model'])
+    m = _mod('ply2gltf')
+    for rel in sorted(need):
+        out = os.path.join(o, *rel.split('/'))
+        if os.path.exists(out):
+            continue
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        m.export(g, [os.path.splitext(os.path.basename(rel))[0]], out + '.part')
+        os.replace(out + '.part', out)
+
+
+def s4_effects(g, o):
+    # 招式特效: ATK 脚本里的 effect 全在 battle.json (黑龙没有 skill_catalog 的 preview/skills.json); 逻辑 35 帧/秒。
+    # --extra 13 项 / 粒子 3022: 同开发机 out/swd4_survey/ext 的导出 (development.md 2026-11-30「黑龙技能特效补全」;
+    #   6039_1 收伏、6513 / 6014 / 6056 见 swd4/battle_swd4.gd; 其余几项和 3022 是更早一次导出留下的, 来源未确认, 照开发机保留)
+    # 粒子 1000 收伏 / 1001 跑步白烟 / 1005 替身 / 3007 爆炸、3008 機關爆炸 (敌人死亡 0x456ae4) (程序直接建, swd4/battle_swd4.gd)
+    _mod('effects').main([g, os.path.join(o, 'effects'), '--skills', os.path.join(o, 'game', 'battle.json'),
+                          '--extra', '35:231,6006:0,6037:0,6038:0,6039:0-1,6048:0,7104:0,8999:0,9007:1,6513:0,6014:0,6056:0',
+                          '--particles', '1000,1001,1005,3022,3007,3008', '--fps', '35'])
+
+
+def s4_audio(g, o):
+    # 同苍之涛: 音乐 Music/ 和音效 Act/all.snd 复制到 audio/ (游戏读 audio/Music、audio/ACT/all.snd)
+    dst = os.path.join(o, 'audio')
+    os.makedirs(os.path.join(dst, 'Music'), exist_ok=True)
+    os.makedirs(os.path.join(dst, 'ACT'), exist_ok=True)
+    music = _ci(g, 'Music')
+    pairs = [(os.path.join(music, f), os.path.join(dst, 'Music', f)) for f in os.listdir(music) if os.path.isfile(os.path.join(music, f))]
+    pairs.append((_ci(g, 'ACT', 'all.snd'), os.path.join(dst, 'ACT', 'all.snd')))
+    for src, d in pairs:
+        _copy(src, d)
+
+
+def s4_video(g, o):
+    # 过场动画 Video/*.bik → video/*.ogv (同苍之涛 convert_video; 全部 23 段都转, 含事件 2035 播的 Rich6Demo)
+    m = _mod('convert_video')
+    m.PROGRESS = progress
+    if not os.path.isdir(os.path.join(g, 'VIDEO')):   # convert_video 按 <游戏>/VIDEO 找; 黑龙原版是 Video, Windows / mac 不分大小写
+        raise SystemExit('找不到过场动画目录 Video')
+    m.main([g, o])
+
+
+STEPS_SWD4 = [
+    ('ui', '界面图片', step_ui),
+    ('text', '文本', step_text),
+    ('music', '音乐表', step_music),
+    ('scenes', '场景模型', step_scenes),
+    ('game', '游戏数据', s4_game),
+    ('actors', '角色模型', s4_actors),
+    ('models', '界面模型', s4_models),
+    ('effects', '技能特效', s4_effects),
+    ('audio', '音乐与音效', s4_audio),
+    ('video', '过场动画', s4_video),
+]
+WIPE_SWD4 = ['ui', 'text', 'scenes', 'game', 'models', 'effects']   # 版本变化时删掉 (不含 audio / video)
+
+
+def _game_steps(kind):
+    """(步骤表, 写进 .steps 的版本字符串, 版本变化时删的目录)"""
+    if kind == 'swd4':
+        return STEPS_SWD4, 'swd4-%d' % VERSION_SWD4, WIPE_SWD4
+    return STEPS, str(VERSION), WIPE
+
+
 # ---------------- 高清 (--hd 2|4): Real-ESRGAN 放大, 同 make hd / make hd4 (发行版只要贴图 tex/ 和界面图, 不写整份 GLB) ----------------
 HD_CACHE = os.path.join('_cache', 'out_realesr-animevideov3_x2')
 HD_VERSION = 3   # 高清规则版本: 和结果目录 .steps/hdversion 不同时整个目录删掉重做
@@ -305,7 +428,10 @@ WIPE = ['ui', 'text', 'stats', 'scene_map.json', 'levels', 'scripts', 'scenes', 
 MODULES = ['tsw2png', 'title_buttons_masks', 'extract_text', 'extract_stats', 'extract_music', 'match_scenes',
            'build_levels', 'disasm_script', 'wld2gltf', 'ply2gltf', 'skill_catalog', 'export_game', 'export_battle',
            'game_lists', 'export_records', 'export_tianshu', 'export_actors', 'export_held', 'export_faces',
-           'export_ui_acts', 'effects', 'convert_video', 'export_minimap', 'apply_update', 'hd_assets', 'hd_textures']
+           'export_ui_acts', 'effects', 'convert_video', 'export_minimap', 'apply_update', 'hd_assets', 'hd_textures',
+           # 黑龙 (STEPS_SWD4) 另外用到的
+           'gameid', 'objdata_swd4', 'level_swd4', 'export_tex_swaps', 'export_swd4_prodlist', 'export_swd4_tianshu_objs',
+           'export_swd4_ts_races']
 
 
 # 提取工具用到的第三方库 (tools/ 下全部模块的 import 扫出来的; 新加依赖要同时加到 extractor.spec 和打包脚本的 pip 列表)
@@ -349,6 +475,14 @@ def selftest():
         emit('masks', _masks())
     except Exception as e:  # noqa: BLE001
         bad.append('masks.bin: %r' % e)
+    try:   # 黑龙: disasm_script.use_game 从自己所在目录读战斗指令覆盖表 (extractor.spec 的 datas)
+        ds = importlib.import_module('disasm_script')
+        p = os.path.join(os.path.dirname(os.path.abspath(ds.__file__)), 'battle_vm_swd4.json')
+        emit('battle_vm_swd4', p if os.path.isfile(p) else '没有')
+        if not os.path.isfile(p):
+            bad.append('battle_vm_swd4.json 没打包进来')
+    except Exception as e:  # noqa: BLE001
+        bad.append('battle_vm_swd4.json: %r' % e)
     emit('utf8_mode', sys.flags.utf8_mode)
     if getattr(sys, 'frozen', False) and os.name == 'nt' and not sys.flags.utf8_mode:
         bad.append('没有开 UTF-8 模式 (extractor.spec 的 X utf8)')
@@ -406,6 +540,7 @@ def main():
     ap.add_argument('--selftest', action='store_true')
     ap.add_argument('--only', default='')
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--expect', default='', help='czt / swd4: 正版目录必须是这部游戏 (黑龙的游戏端传; 苍之涛的游戏端不传)')
     ap.add_argument('--hd', type=int, choices=(2, 4), help='高清素材: 放大 --out (提取目录) 里的贴图, 要 --esrgan')
     ap.add_argument('--esrgan', default='')
     ap.add_argument('--hd-video', action='store_true', help='过场动画 2 倍高清: 要 --game、--out (提取目录) 和 --esrgan (用它旁边的 ONNX 模型)')
@@ -432,28 +567,57 @@ def main():
     if not a.game or not a.out:
         ap.error('需要 --game 和 --out')
     game, out = os.path.abspath(a.game), os.path.abspath(a.out)
-    if not os.path.isdir(os.path.join(game, 'Model')) or not os.path.isfile(os.path.join(game, 'ACT', 'all.snd')):
+    gameid = importlib.import_module('gameid')
+    kind = gameid.detect(game) if os.path.isdir(game) else ''   # 看到 SWD4.exe 是黑龙, 否则按苍之涛 (同时设好 Big5 / cp950 解码表)
+    if a.expect and kind != a.expect:   # 游戏端 (黑龙) 传 --expect: 选错成另一部游戏的目录时不提取
+        emit('FAIL check ' + {'swd4': '不是《轩辕剑肆·黑龙舞兮云飞扬》的安装目录（缺少 SWD4.exe）',
+                              'czt': '不是《轩辕剑外传·苍之涛》的安装目录'}.get(a.expect, '游戏不对'))
+        return 1
+    if kind == 'swd4':
+        if not os.path.isdir(_ci(game, 'Model')) or not os.path.isfile(_ci(game, 'ACT', 'all.snd')):
+            emit('FAIL check 不是《轩辕剑肆·黑龙舞兮云飞扬》的安装目录（缺少 Model 或 Act/all.snd）')
+            return 1
+    elif not os.path.isdir(os.path.join(game, 'Model')) or not os.path.isfile(os.path.join(game, 'ACT', 'all.snd')):
         emit('FAIL check 不是《轩辕剑外传·苍之涛》的安装目录（缺少 Model 或 ACT/all.snd）')
         return 1
+    steps, ver, wipe = _game_steps(kind)
     only = set(x for x in a.only.split(',') if x)
     marks = os.path.join(out, '.steps')
     os.makedirs(marks, exist_ok=True)
     vf = os.path.join(marks, 'version')
     old = open(vf).read().strip() if os.path.exists(vf) else ''
-    if old != str(VERSION) or a.force:
+    if old and old.startswith('swd4-') != (kind == 'swd4'):
+        # 提取目录里是另一部游戏的结果: 不删 (默认目录两部游戏不同: extracted / extracted_swd4, 只有手动指错才会到这里)
+        emit('FAIL check 提取目录里已经是另一部游戏的素材，请换一个目录：' + out)
+        return 1
+    partial = PARTIAL_SWD4 if kind == 'swd4' else PARTIAL
+    if old in partial and not a.force:   # 旧版本: 只重做受影响的步骤
+        psteps, pdirs = partial[old]
+        for s in psteps:
+            p = os.path.join(marks, s + '.done')
+            if os.path.exists(p):
+                os.remove(p)
+        if os.path.exists(os.path.join(marks, 'complete')):
+            os.remove(os.path.join(marks, 'complete'))
+        for d in pdirs:
+            p = os.path.join(out, d)
+            if os.path.isdir(p):
+                shutil.rmtree(p)
+        open(vf, 'w').write('%s\n' % ver)
+    elif old != ver or a.force:
         # 提取规则变了: 旧结果整个删掉重做 (有的工具按修改时间跳过已有文件, 只删 .done 不够);
         # 视频 (转一次很慢, 规则很少变) 和音频 (原样复制) 保留, 它们的步骤照样重跑, 已有文件跳过
         for f in glob.glob(os.path.join(marks, '*.done')) + glob.glob(os.path.join(marks, 'complete')):
             os.remove(f)   # 全新目录里还没有 complete, 用 glob 只删存在的
-        for d in WIPE if old or a.force else []:   # 只清提取器自己建过的目录 (有 version), 不碰开发用的 extracted/
+        for d in wipe if old or a.force else []:   # 只清提取器自己建过的目录 (有 version), 不碰开发用的 extracted/
             p = os.path.join(out, d)
             if os.path.isdir(p):
                 shutil.rmtree(p)
             elif os.path.exists(p):
                 os.remove(p)
-        open(vf, 'w').write('%d\n' % VERSION)
+        open(vf, 'w').write('%s\n' % ver)   # 苍之涛: str(VERSION), 和以前的 '%d' 写法字节相同
     t_all = time.time()
-    todo = [s for s in STEPS if not only or s[0] in only]
+    todo = [s for s in steps if not only or s[0] in only]
     for k, (name, desc, fn) in enumerate(todo):
         mark = os.path.join(marks, name + '.done')
         if os.path.exists(mark):
@@ -479,7 +643,7 @@ def main():
         open(mark, 'w').write('%.1f\n' % (time.time() - t0))
         emit('DONE', name, '%.1f' % (time.time() - t0))
     if not only:
-        open(os.path.join(marks, 'complete'), 'w').write('%d\n' % VERSION)
+        open(os.path.join(marks, 'complete'), 'w').write('%s\n' % ver)
     emit('ALL_DONE', '%.1f' % (time.time() - t_all))
     return 0
 

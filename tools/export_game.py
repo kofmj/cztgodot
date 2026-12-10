@@ -52,6 +52,7 @@ def convert(ins):
 
 
 def main(game, ext):
+    D.use_game(game)
     out = os.path.join(ext, 'game')
     os.makedirs(os.path.join(out, 'events'), exist_ok=True)
     stats = {}
@@ -101,7 +102,8 @@ def main(game, ext):
         mi = index.get(mid, {})
         # MAP 头 +0x56 的 6 个 float = 雾 (0x4146bb → 0x412d09): p0..p2 雾色, p3/p4 起点, p5 → 偏移 1.01−p5; p4 > 0 才开
         fog = None
-        mp = os.path.join(game, 'MAP', 'WLD%d.MAP' % mid)
+        sky = None
+        mp = os.path.join(game, 'MAP', 'WLD%05d.MAP' % mid)
         if os.path.exists(mp):
             with open(mp, 'rb') as fh:
                 hdr = fh.read(0x56 + 24)
@@ -109,12 +111,22 @@ def main(game, ext):
                 p6 = struct.unpack_from('<6f', hdr, 0x56)
                 if p6[4] > 0:
                     fog = [round(x, 4) for x in p6]
+            # 地图天空: MAP 头 +0x0e 天空 ACT, +0x10 动作。两作相同 —
+            #   黑龙 SWD4.exe load_map 0x490800 读进 [0xac4e0e] / [0xac4e10], 地图绘制 0x4a8f60 先填黑, 再画这个 ACT (0x4a909f–0x4a9316);
+            #   苍之涛 SWDMD_GB.EXE load_map 0x467901 读进 [0xa84d1e] / [0xa84d20], 地图帧 0x477d28 先填黑 (0x477e08), 再画 (0x477e0d–0x477fa9)。
+            #   苍之涛 128 张 MAP 只有 14999「測試_天書地板_舊」有: ACT 15001 动作 0 (没有事件 change_map 到这张图, 正常流程进不去)
+            if len(hdr) >= 0x12:
+                sa, sq = struct.unpack_from('<2H', hdr, 0x0e)
+                if sa:
+                    sky = [sa, sq]
         maps[mid] = {'name': names_tr[mid], 'title': D._cc(disp.get(mid, '')), 'scene': 'scenes/%s.glb' % wld, 'wld': wld,
                      'offset': done_wld[wld], 'boxes': M.map_boxes(game, mid),
                      'npcs': [a for a in actors if a['map'] == mid],
                      'encounters': bool(mi.get('encounters')), 'flags': mi.get('flags', 0),
                      'zones': [z for z in zones if z['map'] == mid], 'music': music.get(mid), 'fog': fog,
                      'talisman_event': talisman.get(mid)}   # 在这张图用土地神符启动的事件 (MAPS.DAT 第 17 段)
+        if md.kind == 'swd4' or sky:   # 苍之涛只给有天空的图写这一项 (其他图 maps.json 逐字节不变)
+            maps[mid]['sky'] = sky
     with open(os.path.join(out, 'maps.json'), 'w', encoding='utf-8') as f:
         json.dump(maps, f, ensure_ascii=False, separators=(',', ':'))
     with open(os.path.join(out, 'new_game.json'), 'w', encoding='utf-8') as f:

@@ -13,11 +13,57 @@ PROLOGUE_MAPS = [12403, 12201, 12202, 12412, 12603, 12607, 12602, 12605, 12606, 
 PROLOGUE_BATTLES = [18, 19, 245, 246, 247, 248, 249, 25, 251, 274] + list(range(8, 25))
 
 
+def _is_actor_act(a):
+    return 0 < a < 12000 or a >= 15000   # 12000–14999 是场景 (WLD)
+
+
+def main_swd4(ext, maps, B):
+    """黑龙 (SWD4.exe): 只写 game/actors_needed.txt (技能特效由 effects.py 直接扫 battle.json, 不用 battle_fx_src / field_fx_src)。
+    苍之涛那套 (队员 1/2/3/11、图鉴种族 110–120、天书房舍 9501–9526、标题竹叶等) 是苍之涛的编号, 黑龙不套用; 黑龙按下面各处:
+      地图常驻角色 + 天空 ACT (maps.json, export_game.py); 开局角色表 MAPS.DAT 段 2 里 map 0 的角色 (new_game.json; 例 傀儡 1130..1139
+      = ACT 17000, swd4/sw4_puppet.gd); 事件 place_actor_map / set_act; 战场敌人; FIGTALK 0x32 replace_unit 换上的单位
+      (战场 45 韩国古墓墓主 6 号换成 204); 队员 = ObjData 1 / 2 / 4 (0x450289); 机关屋 501 / 紫云塔 502 (FIGTALK 0x35, 0x405ef0);
+      机关页 3D 模型 ACT 46–48 (idx + 46, 0x4b4350)"""
+    g = os.path.join(ext, 'game')
+    acts = {1, 2, 4, 46, 47, 48, 501, 502}
+    for m in maps.values():
+        for n in m['npcs']:
+            acts.add(n['act'])
+        if m.get('sky'):
+            acts.add(m['sky'][0])
+    ng = os.path.join(g, 'new_game.json')
+    if os.path.exists(ng):
+        for n in json.load(open(ng)).get('actors', []):
+            acts.add(n['act'])
+    base_act = {n['actor']: n['act'] for mp in maps.values() for n in mp['npcs']}
+    for f in sorted(os.listdir(os.path.join(g, 'events'))):
+        d = json.load(open(os.path.join(g, 'events', f)))
+        for code in d['codes'].values():
+            for ins in code:
+                if ins[1] == 'place_actor_map':
+                    acts.add(base_act.get(ins[2], 0))
+                elif ins[1] == 'set_act':
+                    acts.add(ins[3])
+    for bf in B['battlefields'].values():
+        for e in bf['enemies']:
+            acts.add(e['id'])
+    for code in B['figtalk'].values():
+        for ins in code:
+            if ins[1] == 'replace_unit':
+                acts.add(ins[3])
+    acts = sorted(a for a in acts if isinstance(a, int) and _is_actor_act(a))
+    with open(os.path.join(g, 'actors_needed.txt'), 'w') as f:
+        f.write('\n'.join(str(a) for a in acts))
+    print('角色模型 %d 个 (黑龙)' % len(acts))
+
+
 def main(ext):
     global PROLOGUE_MAPS, PROLOGUE_BATTLES
     g = os.path.join(ext, 'game')
     maps = json.load(open(os.path.join(g, 'maps.json')))
     B = json.load(open(os.path.join(g, 'battle.json')))
+    if B.get('game') == 'swd4':   # export_battle.main_swd4 写的标记; 苍之涛 battle.json 没有这一项, 走下面原来的流程 (输出不变)
+        return main_swd4(ext, maps, B)
     # 第一章起改为全游戏: 所有地图、所有战场 (一次导出, 后面各章不用再补)
     PROLOGUE_MAPS = sorted(int(k) for k in maps)
     PROLOGUE_BATTLES = sorted(int(k) for k in B['battlefields'])
@@ -27,6 +73,8 @@ def main(ext):
         for n in maps[str(m)]['npcs']:
             if 0 < n['act'] < 12000 or n['act'] >= 15000:   # 12000–14999 是场景 (WLD)
                 acts.add(n['act'])
+        if maps[str(m)].get('sky'):   # 地图天空 ACT (MAP 头 +0x0e, export_game.py); 苍之涛只有 14999 有 (ACT 15001)
+            acts.add(maps[str(m)]['sky'][0])
     # 被脚本搬到其他地图的角色 (place_actor_map, 例: 神秘兔子 2461 记录在 13031) 用它原始记录的 ACT
     base_act = {n['actor']: n['act'] for mp in maps.values() for n in mp['npcs']}
     for f in os.listdir(os.path.join(g, 'events')):

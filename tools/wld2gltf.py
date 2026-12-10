@@ -245,7 +245,7 @@ def add_animated(g, game, ob, idx, parent, additive, cache, anim, aps=None, stil
 UV_ANIM = {}   # 节点名 → {fps, frames: [[du, dv], ...]} (当前场景)
 
 
-def export(game, name, out_dir, aps=None, uv=None):
+def export(game, name, out_dir, aps=None, uv=None, prefix=None):
     """aps: 场景动作逐拍帧号 (None = 没有地图用到); uv: scene_anim.scene_uv 里这个场景的条目"""
     UV_ANIM.clear()
     objs, _ = parse(os.path.join(game, 'Model', name + '.WLD'))
@@ -316,7 +316,9 @@ def export(game, name, out_dir, aps=None, uv=None):
     animated = sum(len(v) for v in moving.values())
     info = {'scene': name, 'objects': len(objs), 'textures': len(cache), 'animated_objects': animated,
             'backdrop_textures': sorted({k[0] for k in layers['backdrop']}), 'markers': markers, 'uv_anim': dict(UV_ANIM),
-            'frames': aps, 'uv_scroll': {str(k): v for k, v in (uv or {}).get('maps', {}).items()}}
+            'frames': aps, 'uv_scroll': {str(k): v for k, v in (uv or {}).get('maps', {}).items()},
+            'prefix_maps': {str(k): v for k, v in (prefix or {}).get('maps', {}).items()},   # 地图号 → 只循环播开头 n 拍
+            'prefix_bfs': {str(k): v for k, v in (prefix or {}).get('bfs', {}).items()}}     # 战场号 → 同上
     with open(os.path.join(out_dir, name + '.markers.json'), 'w') as f:
         json.dump(info, f, ensure_ascii=False, indent=1)
     return name, len(objs), animated
@@ -335,7 +337,7 @@ def run(game, out, names=None):
     frames = scene_anim.scene_frames(game)
     uv = scene_anim.scene_uv(game, frames)
     with Pool() as pool:
-        for r in pool.imap_unordered(_job, [(game, n, out, frames.get(n, {}).get('aps'), uv.get(n)) for n in names]):
+        for r in pool.imap_unordered(_job, [(game, n, out, frames.get(n, {}).get('aps'), uv.get(n), {'maps': frames.get(n, {}).get('prefix_maps', {}), 'bfs': frames.get(n, {}).get('prefix_bfs', {})}) for n in names]):
             if r[1] == 'ERR':
                 print('FAIL', r)
     print('done', len(names))

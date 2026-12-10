@@ -65,7 +65,9 @@ static func frame(act: int, qq: int, ticks: int) -> Dictionary:
 	if f.size() > 4 and f[4] is Array and (f[4] as Array).size() >= 4:
 		reg = Rect2(float(f[4][0]), float(f[4][1]), float(f[4][2]), float(f[4][3]))
 	var ex: Dictionary = f[5] if f.size() > 5 and f[5] is Dictionary else {}
-	return {"tex": _texture(str(f[0])), "pivot": Vector2(float(f[2]), float(f[3])), "region": reg, "index": idx, "done": done,
+	# 黑龙 PT 0 (3D 模型) 的帧没有图片 (f[0] = null), 带 model (GLB 路径) / mf (模型第几帧), 由调用方自己画 3D (见 tools/export_ui_acts.py)
+	return {"tex": _texture(str(f[0])) if f[0] != null else null, "pivot": Vector2(float(f[2]), float(f[3])), "region": reg, "index": idx, "done": done,
+		"model": str(ex.get("model", "")), "mf": int(ex.get("mf", 0)),
 		"cs": Vector2(ex.cs[0], ex.cs[1]) if ex.has("cs") else Vector2.ONE,
 		"pd": Vector2(ex.pd[0], ex.pd[1]) if ex.has("pd") else Vector2.ZERO,
 		"oc": Color8(int(ex.oc[1]), int(ex.oc[2]), int(ex.oc[3]), int(ex.oc[0])) if ex.has("oc") else Color.WHITE,

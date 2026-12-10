@@ -13,6 +13,9 @@ import sys
 
 import opencc
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gameid  # noqa: E402
+
 T2S = opencc.OpenCC('t2s').convert
 
 # Big5 双字节 或 可打印 ASCII，直到 %Q 结束
@@ -20,7 +23,7 @@ TEXT_RE = re.compile(rb'(?:[\xa1-\xf9][\x40-\x7e\xa1-\xfe]|[\x20-\x7e])+?%Q')
 
 
 def big5(b):
-    return b.decode('big5', 'replace')
+    return gameid.text(b)
 
 
 def cstr(b):
@@ -359,7 +362,7 @@ def parse_battlefield(path, objnames):
     b = open(path, 'rb').read()
     used, slots = struct.unpack_from('<HH', b, 0)
     out = []
-    for i in range(slots):
+    for i in range(1000):   # exe (苍之涛 0x44c51d / 黑龙 0x4704f0) 不看表头的 used/slots, 1000 条全读 (黑龙表头 813 条, 实际用到更后面的)
         name = cstr(b[0x18 + 40 * i:0x18 + 40 * i + 40])
         # 战场 N (事件 start_battle N) = 第 N-1 条记录 (0x43fb05): +0x18 敌人坐标 vec4×32, +0x218 朝向 f32×32,
         # +0x27a 战斗场景 ACT (如 12804), +0x282 敌人数, +0x284 敌人编号 (游戏编号) ×24
@@ -389,6 +392,7 @@ def parse_battlefield(path, objnames):
 
 def main():
     G, O = sys.argv[1], sys.argv[2]
+    gameid.detect(G)
     os.makedirs(os.path.join(O, 'gll'), exist_ok=True)
     os.makedirs(os.path.join(O, 'dialogue'), exist_ok=True)
 

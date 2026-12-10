@@ -26,10 +26,73 @@ var fx := {}                     # "id_sub" → Fx
 ##   slot 0 = 施术者本体 (云狐的道具动作等改由车芸本体做时, 记号也取车芸的), slot 1 = 模式 1 下的车芸本体
 var _slots := [{"marks": [], "actor": null, "done": {}}, {"marks": [], "actor": null, "done": {}}]
 var _offset := [0, 0, 0]
+var _fx_hit := {}                # 黑龙 0x4d: "id_sub" → 特效播到 d / e 记号 (节点 +0x1e8)
+## 黑龙 +0x186c「本招跑出去过」: 只有 set_state(0x38) 置 1 (0x451b00, ATK 0x0E / 0x32 / 0x51 跑向目标);
+## 0x39 落地 (0x454dfa) / 0x3a 冲回原位结束 (0x4552ce) / 回待机 0x451db0 (0x451e9a) 清 0。ATK 0x0F 回原位按它分两支 (0x454d50)
+var _sw_moved := false
+## 黑龙 0x50 [0x96a624]: 下一条粒子的 y 用位置 y (不换成身体中点); 0x06 / 0x07 用后清 0
+var _sw_keep_y := false
+## 黑龙 0x06 被 [0x969c14] 跳过时偏移没清 (0x46d4e3 直接 +8): 下一条粒子之前没有新的 0x34 就接着用 (导出时已按「用后清 0」处理, 见 skill_catalog fresh)
+var _sw_carry_off: Variant = null
+## 黑龙执行器 0x4656b0 按指令号 (+0x1834) 每帧给施术者的底动作, 和 ATK 并行跑 (ATK 0x15 set_pose 写的 +0x1838 非 0 时用它代替):
+## 2 奇术 / 3 武术 / 9 机关 / 0xd 攻击(5300) / 0x17 双重 → 0x4554e0 动作 0x1a, 4 物品 → 0x20; 1 普攻 → 0x455330 动作 0x19;
+## 6 绝技 (0x4556f0) 只用 +0x1838, 没有底动作。动作选择只看指令号, 不看招式记录、不分角色。
+## ATK 0x10 wait_mark any 等的 [0x969290] 就是这个动作的记号位 (0x4554e0 的返回值); 动作缺失返回 −1, 等待立即通过
+const SW_BASE_POSE := {1: 0x19, 2: 0x1a, 3: 0x1a, 4: 0x20, 9: 0x1a, 0xd: 0x1a, 0x17: 0x1a}
+
+var _sw_base := -1
+
+
+## 黑龙跑向目标 (状态 0x38: ATK 0x0E / 0x32 / 0x51) 到位时 0x4548a0 收尾 (0x454d04–0x454d2c): 清 +0x1838 (ATK set_pose 设的动作),
+## 状态 +0x1834 恢复成进跑步前存的 +0x1836 (= 指令号, set_state 0x451ac9 保存)。下一帧执行器 0x4656b0 又按指令号走 0x455330 / 0x4554e0,
+## 重新播底动作 0x19 / 0x1a / 0x20 (动作号和当前不同就从头播)。以前只在 ATK 开头播一次, 跑完停在跑步动作上, wait_mark any 拿跑步动作的
+## 帧号比底动作的记号立刻通过 —— 敌人普攻 (脚本里没有 set_pose) 看不到出手动作 (用户反馈)。
+## 跳回 (0x454e2e) / 冲回原位 (0x455317) 结束是回待机状态 0, 不走这里
+func _sw_after_run(st: Dictionary) -> void:
+	if not State.is_swd4() or str(st.get("to", "")) != "target" or st.get("fig", false) or caster != atk_owner:
+		return
+	if _sw_base >= 0 and caster.actor and caster.actor.has_pose(_sw_base):
+		_play(_sw_base)
+		_slots[0].done.clear()
+
+
+## 调试: --atk-shot=<目录> 时, ATK set_pose 的动作开始 / 一半 / 播完前各存一张截图 (<目录>/<序号>_<施术者>_p<动作>_<start|mid|end>.png)
+static var _dbg_shot_n := 0
+
+
+func _dbg_pose_shots(p: int) -> void:
+	var dir := ""
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--atk-shot="):
+			dir = a.get_slice("=", 1)
+	if dir == "" or not caster or not is_instance_valid(caster.actor):
+		return
+	var ca: FieldActor = caster.actor
+	var who := caster.name
+	DirAccess.make_dir_recursive_absolute(dir)
+	_dbg_shot_n += 1
+	var n := _dbg_shot_n
+	for k in [["start", 0.0], ["mid", 0.5], ["end", 1.0]]:
+		var want: float = (ca.pose_len - 1) * float(k[1])
+		while is_instance_valid(ca) and ca.pose == p and ca.pose_tick < want:
+			await get_tree().process_frame
+		if not is_instance_valid(ca) or ca.pose != p:
+			return
+		await RenderingServer.frame_post_draw
+		var path := "%s/%d_%s_p%d_%s.png" % [dir, n, who, p, k[0]]
+		get_viewport().get_texture().get_image().save_png(path)
+		print("ATKSHOT %s tick=%.1f/%d f=%d t=%.3f" % [path, ca.pose_tick, ca.pose_len, Engine.get_process_frames(), Time.get_ticks_msec() / 1000.0])
 
 
 func run() -> void:
 	atk_owner = caster
+	if State.is_swd4():
+		var bp := int(SW_BASE_POSE.get(int(act.get("_cmd", 0)), -1))
+		_sw_base = bp
+		if bp >= 0 and caster.actor and caster.actor.has_pose(bp):
+			_play(bp)   # 脚本里的 pose 步骤随后立刻覆盖 (= +0x1838 优先)
+			if OS.get_cmdline_user_args().has("--trace-events"):
+				print("ATK_BASE %s cmd=%d pose=%d len=%d marks=%s" % [caster.name, int(act.get("_cmd", 0)), bp, caster.actor.pose_len, str(_slots[0].marks)])
 	var pending := 0.0
 	var pending_fig := 0.0   # 模式 1 下车芸本体动作的剩余时长: 和施术者本体的动作各自计时, 互不等待
 	var i := 0
@@ -46,7 +109,9 @@ func run() -> void:
 			caster = eu
 			_slots[0].actor = caster.actor
 		if OS.get_cmdline_user_args().has("--trace-events"):
-			print("ATK f=%d %s #%d %s" % [Engine.get_process_frames(), caster.name, i - 1, str(st)])
+			var ca0: FieldActor = caster.actor if caster and is_instance_valid(caster.actor) else null
+			print("ATK f=%d t=%.3f %s #%d pose=%s tick=%s/%s %s" % [Engine.get_process_frames(), Time.get_ticks_msec() / 1000.0, caster.name, i - 1,
+				str(ca0.pose) if ca0 else "-", str(snappedf(ca0.pose_tick, 0.1)) if ca0 else "-", str(ca0.pose_len) if ca0 else "-", str(st)])
 		match str(st.t):
 			"pose":
 				# set_pose (0x15 → 0x431787): 只写动作号, 立刻切, 不等上一个动作 (以前等上一个播完才切, 三刀之间拖很长; 用户反馈)
@@ -54,6 +119,7 @@ func run() -> void:
 					_play_fig(int(st.pose))
 				else:
 					_play(int(st.pose))
+					_dbg_pose_shots(int(st.pose))
 			"wait_anim":
 				# wait_anim (0x13 → 0x44a060): 参数 0 = 等执行者当前动作播完 (播放器 = 单位 +0x14, +0xc0 bit0: 帧流读到 2O 时
 				# 0x41ddfe 置位); 参数 N = 等播到第 N 帧 (+0xb0 ≥ N), 然后写 区间循环起点 +0xa4 = 终点 +0xa6 = N, 不定格。
@@ -73,6 +139,7 @@ func run() -> void:
 				# 原版移动指令 (0x0e run_to_target 等) 不等前一个动作播完, 直接切动作开始移动 (要等用 wait_anim)
 				pending = 0.0
 				await _move(st)
+				_sw_after_run(st)
 			"effect":
 				_spawn_fx(st)
 				await _wait(TICK)
@@ -113,6 +180,25 @@ func run() -> void:
 			"branch":
 				if _branch_true(st):
 					i = int(st.to)
+				elif st.get("yield", false):
+					await _wait(TICK)   # 黑龙 0x52 不跳时 +6 并让出本帧 (0x4701fa)
+			"goto":
+				i = int(st.to)   # 黑龙 0x01 (0x46cc50)
+			"tick":
+				await _wait(TICK)   # 黑龙 0x4b: 让出本帧
+			"wait_fx_hit":
+				# 黑龙 0x4d (0x4c1b40): 等特效节点 +0x1e8 (d / e 记号置位, 0x4c0da2 / 0x4c0e08) 后清 0。
+				# 原版找不到这个特效节点时一直停在本条; 这里特效不存在 (或已删) 就不等, 免得卡死
+				var kh := "%d_%d" % [int(st.id), int(st.sub)]
+				while not _fx_hit.get(kh, false) and (fx.get(kh, []) as Array).any(func(x): return is_instance_valid(x)):
+					await get_tree().process_frame
+				_fx_hit.erase(kh)
+			"afterimage4":
+				# 黑龙 0x36 (0x45c920): 开 → unit+0x18a5 = 间隔 N、+0x18a6 = 衰减 D; 关 → 两个都清 0。
+				# 绘制 0x4529a0 (0x453aa1): N ≠ 0 且帧号 (+0xc4 = 播放器 +0xb0) % N == 0 → 0x4c2bb0 生成分身, 颜色固定 (A 150, R/G/B 255),
+				# 衰减 = D; 0x4c2bb0 若和上一个分身的动作 / 帧相同就不生成。绘制 / 衰减 0x4c2d60 每个单位绘制时调一次 (同苍之涛 0x48fde0)
+				var v4: Array = st.get("v", [0, 0])
+				_afterimage_set({"on": bool(st.on), "args": v4, "argb": [150, 255, 255, 255], "dedupe": true})
 			"if_hit":
 				if targets.size() and _result(targets[0]) == int(st.value):
 					i = int(st.to)
@@ -128,22 +214,39 @@ func run() -> void:
 				match str(st.op):
 					"instant":
 						cam_instant = true    # camera_instant_on (0x24): 之后的镜头指令不等到位
+						sw_cam_instant = true
 					"instant_off":
 						cam_instant = false   # camera_instant_off (0x25): 之后的镜头指令等镜头到位再往下
+						sw_cam_instant = false
 					_:
+						if str(st.op) == "reset_follow":
+							sw_cam_instant = true   # 黑龙 0x1e (0x46e5ff) 也把 [0x94dc7c] 置 1
 						bt.cam_op(st, caster, targets)
 				if OS.get_cmdline_user_args().has("--trace-cam"):
 					print("CAM f=%d %s mode=%s ang=%s angt=%s d=%.0f dt=%.0f" % [Engine.get_process_frames(), str(st.op), str(bt.cam.mode), str(bt.cam.ang.round()), str(bt.cam.angt.round()), bt.cam.d, bt.cam.dt])
 				# 等镜头到位: pos / look / zoom 和 0x29 对准施术者 (第二次进入 0x44a80e 才检查到位); 0x2a 不等
-				if str(st.op) in ["look", "zoom", "pos", "follow_caster"] and not cam_instant:
+				var sw := State.is_swd4()
+				if str(st.op) in ["look", "zoom", "pos", "follow_caster"] and not (sw_cam_instant if sw else cam_instant):
 					var t0 := _now()
-					await bt.cam_wait()
+					var ch := -1
+					if sw:
+						ch = {"look": 1, "zoom": 2}.get(str(st.op), 0)   # pos / follow_caster → 注视点
+					await bt.cam_wait(ch)
+					pending = maxf(pending - (_now() - t0), 0.0)
+				elif sw and str(st.op) in ["look", "zoom", "pos", "follow_caster"]:
+					# 黑龙 0x26–0x29 不等到位时也占两拍: 第一次进来设目标并结束本拍 (+0x10 = 1), 下一拍见 [0x94dc7c] ≠ 0 前进并结束本拍
+					var t0 := _now()
+					await _wait(2.0 / 35.0)
 					pending = maxf(pending - (_now() - t0), 0.0)
 			"message":
 				bt._message(str(st.text))
+			"recall_guards":   # 黑龙 ATK 0x4e (0x46ffdd → 0x46aea0): 收回全部护驾, 同帧继续 (苍之涛数据里没有这一步)
+				if bt.has_method("recall_guards"):
+					bt.recall_guards()
 			"video":
 				if bt.field and bt.field.has_method("play_video"):
-					await bt.field.play_video(str(st.file))
+					# 招式 CG: 已看过的自动跳过, 人物出招动作照常继续
+					await bt.field.play_video(str(st.file), true)
 			"caster_fade":
 				var fa: FieldActor = caster.figure if st.get("fig", false) and caster.figure else caster.actor
 				if fa:
@@ -263,7 +366,31 @@ func run() -> void:
 				bt.tint_to(st)
 			"chant_release":
 				caster.chant_atk = int(st.atk)
+			"particle":
+				_sw_particle(st)
+				await _wait(TICK)   # 0x06 / 0x07 (含被 [0x969c14] 跳过的那一支) 都是本帧结束
+				pending = maxf(pending - TICK, 0.0)
+			"particle_attach":
+				_sw_particle_attach(int(st.id), int(st.slot))   # 黑龙 0x0c (0x46e074): 同帧继续
+			"particle_detach":
+				_sw_particle_detach(caster, int(st.slot))       # 黑龙 0x0d (0x45c640): 本帧结束
+				await _wait(TICK)
+				pending = maxf(pending - TICK, 0.0)
+			"particle_keep_y":
+				_sw_keep_y = true   # 黑龙 0x50 (0x470062): [0x96a624] = 1, 本帧结束
+				await _wait(TICK)
+				pending = maxf(pending - TICK, 0.0)
+			"wait_pose_end":
+				# 黑龙 0x12 (0x46e2d7 → 0x45c6b0): 等施术者 +0xd4 位 0 = 当前动作播到结束标记 (同 0x0F 回原位那支的判断, _sw_home_in_place)
+				var t3 := _now()
+				var wp: FieldActor = _slots[0].actor if is_instance_valid(_slots[0].actor) else caster.actor
+				while is_instance_valid(wp) and not wp.pose_loop and wp.pose_tick < wp.pose_len - 1:
+					await get_tree().process_frame
+				await _wait(TICK)
+				pending = maxf(pending - (_now() - t3), 0.0)
 	caster = atk_owner
+	if "sw_c14" in bt:
+		bt.sw_c14 = false   # 0x46e5ce: ATK 结束清 [0x969c14]
 	if pending > 0.0:
 		await _wait(pending)
 	# 补结算
@@ -454,6 +581,15 @@ func _branch_true(st: Dictionary) -> bool:
 		if u == null:
 			continue
 		match str(st.cond):
+			"f9":   # 黑龙 0x43: 记录 +0xf9 (键 0x514 / 0x803) == 1
+				if int(u.rec.get("x803", u.rec.get("x514", 0))) == 1:
+					return true
+			"res31_1", "res31_0":
+				# 黑龙 0x47 / 0x48: 施术者 0x45f580 属性节点 buf+0x31 —— 我方的属性节点 (unit+0x1610) 未接, 当「取不到节点」都不跳
+				pass
+			"guest":   # 黑龙 0x52: +0x187c
+				if u.guest:
+					return true
 			"party":
 				if u.party:
 					return true
@@ -467,6 +603,11 @@ func _branch_true(st: Dictionary) -> bool:
 
 
 var cam_instant := false   # [0x907df4]: 0 = 镜头指令等到位 (默认)
+## 黑龙的「镜头指令不等到位」[0x94dc7c] 是全局变量, 不随招式重置: 只有 ATK 0x24 / 0x1e 置 1 (0x46e82f / 0x46e5ff)、0x25 清 0 (0x46e84d),
+## 没有别的写入 (开战也不清)。几乎所有招式开头都是 0x24 且不清 (9000 个里 8791 个结束时还是 1), 只有开场演出等少数脚本末尾 0x25。
+## 以前按苍之涛做成每个招式从 0 开始 → 墨家拳 (ATK 101, 脚本里没有 0x24) 的 zoom 每次都等距离通道到位 (1500→800 约 1.3 秒),
+## 出拳动作 61 (51 帧) 播完才放拳影 (用户反馈)。原版只在开场演出 0x25 之后的第一次出手会等
+static var sw_cam_instant := false
 
 
 # ---------------- 残影 (ATK 0x36) / 武器拖尾 (ATK 0x3b) ----------------
@@ -485,6 +626,7 @@ func _afterimage_set(st: Dictionary) -> void:
 		bt.world_node().add_child(ai)
 	var g: Array = st.args
 	var c: Array = st.argb
+	ai.dedupe = bool(st.get("dedupe", false))
 	if st.on:
 		ai.every = int(g[0])
 		ai.fade = int(g[1])
@@ -500,6 +642,8 @@ class Afterimage extends Node:
 	var every := 0
 	var fade := 0
 	var col := Color.WHITE
+	var dedupe := false        # 黑龙 0x4c2bb0: 和上一个分身同动作同帧不再生成
+	var _last := [-1, -1]
 	var _acc := 0.0
 	var _ghosts: Array = []   # [节点, 材质表, alpha (0..255), 每帧衰减]
 
@@ -513,7 +657,9 @@ class Afterimage extends Node:
 			if a and not a.pose_loop and a.pose_len > 0:
 				fr = mini(fr, a.pose_len - 1)
 			if every > 0 and a and fr % every == 0:
-				_spawn(a)
+				if not dedupe or _last != [a.pose, fr]:
+					_last = [a.pose, fr]
+					_spawn(a)
 			# 绘制 / 衰减 0x48fde0 不是每帧一次: 它在单位绘制 0x43258e → 0x43e757 末尾调用, 每帧按单位列表 (0x908468, 共 [0x925250] 个)
 			# 每个单位调一次 (空槽、ACT 类型 ≠ 0 的跳过)。每次调用把全部残影用当前 alpha 画一遍 (混合 2), 再减衰减值, ≤ 0 删除。
 			# 所以一帧里每个分身叠画 K 次、衰减 K 次 (K = 单位数); 叠画后的透明度 = 1 − Π(1 − aᵢ)
@@ -548,6 +694,11 @@ class Afterimage extends Node:
 ##   这一节 alpha = A; 每帧画的时候每一节 alpha −= L, 超出 1..255 就删 —— L 是每帧减的透明度, 不是长度。相邻两节之间画四边形,
 ##   整节同一个 alpha, 无贴图, 加法混合。「关」= A 为 0: 新节一出现就被删, 旧节照常淡完
 func _trail_set(st: Dictionary) -> void:
+	# 黑龙 0x3b (SWD4 0x46f944 → 0x45c970) 是另一套: 无条件开 +0x1864, 绘制 0x453716 用特效池 0x94db18 (0x4c3de0 / 0x4c31f0 / 0x4c32e0)
+	# 按武器挂点 21 / 22 (0x430e90 传 0x14 / 0x15) 一对点加节, 还没逆向完。以前黑龙单位没有手持物, 这里取不到点、什么都不画;
+	# 接上手持武器后不能拿苍之涛的规则去画, 先保持不画
+	if State.is_swd4():
+		return
 	var tr: WeaponTrail = bt.trails.get(caster)
 	if tr == null:
 		tr = WeaponTrail.new()
@@ -694,6 +845,9 @@ func _process(_delta: float) -> void:
 func _wait_mark(mark: String, slot := 0) -> void:
 	var sl: Dictionary = _slots[slot]
 	var who: FieldActor = sl.actor if is_instance_valid(sl.actor) else caster.actor
+	if mark == "any":
+		await _wait_mark_any(sl, who)
+		return
 	var target := -1.0
 	for k in sl.marks.size():
 		var m: Array = sl.marks[k]
@@ -702,6 +856,25 @@ func _wait_mark(mark: String, slot := 0) -> void:
 			target = float(m[0])
 			break
 	while target >= 0.0 and is_instance_valid(who) and who.pose_tick < target:
+		await get_tree().process_frame
+
+
+## 黑龙 0x10 (0x46dfeb): [0x969290] 是锁存位 —— 动作播过 g / d / e 任一记号就置位, 本条等到有位再整个清 0。
+## 所以已经播过、还没被等过的记号直接算数 (一次清掉全部); 都没有就等下一个记号。没有记号的动作不等
+func _wait_mark_any(sl: Dictionary, who: FieldActor) -> void:
+	while true:
+		var passed := false
+		var pending := false
+		for k in sl.marks.size():
+			if sl.done.has("w%d" % k):
+				continue
+			if is_instance_valid(who) and who.pose_tick >= float(sl.marks[k][0]):
+				sl.done["w%d" % k] = true
+				passed = true
+			else:
+				pending = true
+		if passed or not pending or not is_instance_valid(who):
+			return
 		await get_tree().process_frame
 
 
@@ -735,6 +908,21 @@ func _move(st: Dictionary) -> void:
 	var mode := str(st.get("mode", "run"))
 	var spd := float(st.get("speed", 40.0))
 	var q := int(st.pose)
+	if State.is_swd4() and not fig:
+		if str(st.to) == "target":
+			_sw_moved = true
+		elif mode == "arc":
+			# ATK 0x0F (0x46e383 → 每帧 0x454d50): 本招没跑出去过就不跳
+			if not _sw_moved:
+				await _sw_home_in_place(a)
+				return
+			# 跑出去过: 抛物线跳回, 动作 0x1d (set_state 清了 +0x1838, ATK 改不了), 初速 12.0 (0x454f23), 重力 1.0
+			# (导出里的 39 / 10 是苍之涛 0x0F 的数值)
+			q = 0x1d
+			spd = 12.0
+			_sw_moved = false
+		elif mode == "dash":
+			_sw_moved = false
 	var from := a.gpos
 	var dest := home
 	if str(st.to) == "target" and targets.size():
@@ -807,14 +995,30 @@ func _move(st: Dictionary) -> void:
 		var np := a.gpos
 		np.x = minf(np.x + step.x, dest.x) if step.x >= 0.0 else maxf(np.x + step.x, dest.x)
 		np.z = minf(np.z + step.z, dest.z) if step.z >= 0.0 else maxf(np.z + step.z, dest.z)
+		if State.is_swd4() and not fig and bt.has_method("sw_ground"):
+			np = bt.sw_ground(np, 100.0)   # 黑龙跑动每帧贴地 (0x4548a0 → 0x4549f3 / 0x455070 → 0x4551df, dy 100)
 		a.set_game_pos(np, false)
+
+
+## 黑龙 ATK 0x0F 回原位、本招没离开过原位 (0x454d50, +0x186c == 0): 我方 (+0x183a 位 0, 0x4578a0)、非客串 (+0x187c == 0, 0x4578d0)、
+## 进 0x39 前的状态 +0x1836 == 2 (奇术 / 技能槽) → 播动作 0x28 到结束标记 (+0xd4 位 0, 0x454da3..0x454df0); 否则当帧结束。
+## 两支最后都是位置 = 原位、状态 0, 不切待机 (待机 0x18 等 ATK 结束 0x451db0)
+func _sw_home_in_place(a: FieldActor) -> void:
+	if OS.get_cmdline_user_args().has("--trace-events"):
+		print("ATK_HOME_IN_PLACE %s cmd=%d has40=%s" % [caster.name, int(act.get("_cmd", 0)), a.has_pose(0x28)])
+	if caster.party and not caster.guest and int(act.get("_cmd", 0)) == 2 and a.has_pose(0x28):
+		a.play(0x28)
+		while is_instance_valid(a) and a.pose == 0x28 and not a.pose_loop and a.pose_tick < a.pose_len - 1:
+			await get_tree().process_frame
+	if is_instance_valid(a):
+		a.set_game_pos(caster.home, false)
 
 
 ## 移动结束 (0x43bc1d / 0x43c01e / 0x43bc91): 状态归 0、+0x19be 清 0 → 显示待机动作 14 (跑步 28 是循环动作, 不切回会一直原地跑;
 ## 跑向目标后脚本紧接着的 set_pose 会在同一帧换掉它)
 func _move_done(a: FieldActor) -> void:
-	if a.has_pose(Battle.IDLE_POSE):
-		a.play(Battle.IDLE_POSE)
+	if a.has_pose(bt.idle_pose()):
+		a.play(bt.idle_pose())
 	elif a.has_pose(0):
 		a.play(0)
 	if caster.figure and a == caster.figure:
@@ -864,6 +1068,10 @@ func _spawn_fx(st: Dictionary) -> void:
 			places.append([Vector3(o.x, o.y, -o.z if caster.summon else o.z), null])
 		"caster":
 			places.append([caster.pos() + Vector3(o.x, o.y, o.z * sgn), null])
+		"caster4":
+			# 黑龙 0x4b 之后的 0x02 (0x46cd0f / 0x46ced7): 每个目标一个, 位置都取施术者; 偏移只在施术者是客串友军 (+0x187c) 时 z 取反 (0x46cd4d)
+			for t in (targets if targets.size() else [null]):
+				places.append([caster.pos() + Vector3(o.x, o.y, -o.z if caster.guest else o.z), t])
 		_:
 			for t in targets:
 				places.append([t.pos() + Vector3(o.x, o.y, o.z * sgn), t])
@@ -871,9 +1079,12 @@ func _spawn_fx(st: Dictionary) -> void:
 		var t: BattleUnit = pl[1]
 		var cb := Callable()
 		if t:
-			cb = func(kind: String): _settle(t, kind)
+			cb = func(kind: String):
+				_fx_hit[key] = true
+				_settle(t, kind)
 		elif targets.size():
 			cb = func(kind: String):
+				_fx_hit[key] = true
 				for x in targets:
 					_settle(x, kind)
 		var basis := Basis() if caster.party else Basis(Vector3.UP, PI)
@@ -889,3 +1100,111 @@ func _spawn_fx(st: Dictionary) -> void:
 			if not fx.has(key):
 				fx[key] = []
 			fx[key].append(node)
+
+
+## 黑龙 ATK 0x06 / 0x07 粒子 (0x46d38b / 0x46d756 → 0x4c9ac0(编号, x, y, z), 粒子系统 Effect.dat; 苍之涛数据不用这两条)
+## 0x06: [0x969c14] == 1 (上一次结算最后一个目标落空, 0x4691a0) → 清 0、整条跳过 (偏移不清, 留给下一条);
+##   ctx+0xc (0x04) → 只放一个, 位置 = (0,0,0) + 偏移; 否则每个目标一个 (跳过已倒下的敌方: +0x183a & 2 且 +0x1878, 0x457870 / 0x404320)。
+## 0x07: 放在施术者。x / z = 单位位置 + 偏移 (世界轴, 不按阵营翻转);
+## y = 0x50 置过 ? 位置 y : 0x451860 身体中点 (位置 y + 包围盒顶 +0x28 × 缩放 +0x80 / 2), 再 + 偏移 y。用后 [0x96a624] 清 0
+func _sw_particle(st: Dictionary) -> void:
+	var off: Array = st.get("offset", [0, 0, 0])
+	if not bool(st.get("fresh", true)) and _sw_carry_off != null:
+		off = _sw_carry_off
+	_sw_carry_off = null
+	var at := str(st.get("at", "targets"))
+	if at != "caster" and "sw_c14" in bt and bt.sw_c14:
+		bt.sw_c14 = false
+		_sw_carry_off = off
+		if OS.get_cmdline_user_args().has("--trace-events"):
+			print("ATK_PARTICLE skip(c14) id=%d" % int(st.id))
+		return
+	var o := Vector3(float(off[0]), float(off[1]), float(off[2]))
+	var places: Array = []
+	match at:
+		"field":
+			places.append(o)
+		"caster":
+			places.append(_sw_particle_base(caster) + o)
+		_:
+			for t in targets:
+				if t == null or (not t.party and t.dead):
+					continue
+				places.append(_sw_particle_base(t) + o)
+	_sw_keep_y = false
+	Fx.load_db()
+	for pl in places:
+		var em: FxEmitter = Fx.spawn_particles(bt.world_node(), int(st.id), bt.to_world(pl), bt.cam3d())
+		if OS.get_cmdline_user_args().has("--trace-events"):
+			print("ATK_PARTICLE id=%d at=%s pos=%s ok=%s f=%d t=%.3f" % [int(st.id), at, str(pl.round()), em != null, Engine.get_process_frames(), Time.get_ticks_msec() / 1000.0])
+
+
+func _sw_particle_base(u: BattleUnit) -> Vector3:
+	var p := u.pos()
+	if not _sw_keep_y:
+		p.y += _sw_body_top(u) * 0.5   # 0x451860
+	return p
+
+
+## 单位 +0x28 × +0x80: 当前动作包围盒顶 × 动作缩放 (同 0x43193a / bubble 的锚点)
+func _sw_body_top(u: BattleUnit) -> float:
+	var ca := u.actor
+	if ca == null:
+		return 0.0
+	var pm: Dictionary = ca.meta.get("poses", {}).get(str(ca.pose), {})
+	var top := float(pm.bbox[4]) if pm.get("bbox", []).size() >= 6 else 0.0
+	if ca._groups.has(ca._cur_g):
+		top *= (ca._groups[ca._cur_g] as Node3D).transform.basis.get_scale().y
+	return top
+
+
+## 黑龙 0x0c (0x46e074): 粒子建在施术者位置, 挂进施术者槽 slot (+0x1948[slot], 0..15; 原有的先停发射 0x4c5720(0));
+## 之后单位每帧把发射点移到模型挂点 marker(slot+1) (0x4534ea → 0x430e90 / 0x4c56a0)。挂点找不到就留在建立时的位置
+func _sw_particle_attach(pid: int, slot: int) -> void:
+	if slot > 0xf or caster.actor == null or not Fx.load_db():
+		return
+	var p: Dictionary = Fx._db.get("_particles", {}).get(str(pid), {})
+	if p.is_empty():
+		return
+	_sw_particle_detach(caster, slot)
+	var at := Node3D.new()
+	var sk: Skeleton3D = null
+	var bone := -1
+	for n in caster.actor.find_children("*", "Skeleton3D", true, false):
+		var s3 := n as Skeleton3D
+		for bi in s3.get_bone_count():
+			if s3.get_bone_name(bi).begins_with("marker%d_" % (slot + 1)):
+				sk = s3
+				bone = bi
+		if bone >= 0:
+			break
+	if bone >= 0:
+		var ba := BoneAttachment3D.new()
+		ba.bone_idx = bone
+		sk.add_child(ba)
+		at = ba
+	else:
+		at.top_level = true
+		bt.world_node().add_child(at)
+		at.global_position = bt.to_world(caster.pos())
+	var em := FxEmitter.new()
+	em.anchor = at
+	bt.world_node().add_child(em)
+	em.setup(p, Fx._db.get(str(p.get("visual", "")), {}), Fx._dir, bt.cam3d())
+	var slots: Dictionary = caster.get_meta("sw_pslots", {})
+	slots[slot] = [em, at]
+	caster.set_meta("sw_pslots", slots)
+	if OS.get_cmdline_user_args().has("--trace-events"):
+		print("ATK_PARTICLE_ATTACH id=%d slot=%d marker=%s" % [pid, slot, bone >= 0])
+
+
+## 黑龙 0x45c640: 槽里的粒子停发射 (0x4c5720(0): 系统 +0x14 = 0, 已生成的粒子照常飞完), 槽清 0
+func _sw_particle_detach(u: BattleUnit, slot: int) -> void:
+	var slots: Dictionary = u.get_meta("sw_pslots", {})
+	if not slots.has(slot):
+		return
+	var h: Array = slots[slot]
+	if is_instance_valid(h[0]):
+		(h[0] as FxEmitter).emitting = false
+	slots.erase(slot)
+	u.set_meta("sw_pslots", slots)

@@ -82,6 +82,10 @@ export function ListOpcodes() {
   return window['go']['main']['App']['ListOpcodes']();
 }
 
+export function ListProjectFiles(arg1) {
+  return window['go']['main']['App']['ListProjectFiles'](arg1);
+}
+
 export function ListSkills() {
   return window['go']['main']['App']['ListSkills']();
 }
@@ -110,12 +114,20 @@ export function ReplaceModel(arg1, arg2, arg3) {
   return window['go']['main']['App']['ReplaceModel'](arg1, arg2, arg3);
 }
 
+export function RevealDir(arg1) {
+  return window['go']['main']['App']['RevealDir'](arg1);
+}
+
 export function RevealInFinder(arg1) {
   return window['go']['main']['App']['RevealInFinder'](arg1);
 }
 
 export function SaveProject(arg1) {
   return window['go']['main']['App']['SaveProject'](arg1);
+}
+
+export function SetGame(arg1) {
+  return window['go']['main']['App']['SetGame'](arg1);
 }
 
 export function Validate(arg1) {

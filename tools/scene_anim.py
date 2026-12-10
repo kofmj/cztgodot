@@ -50,6 +50,25 @@ def _action_ops(acts, act, action):
     return ops
 
 
+def _prefix(e, aps, key, who):
+    """同一场景被不同地图 / 战场用成不同长度的帧序列, 而短的正好是长的开头 (黑龙: MAP00040 地图 1 播 12 拍、地图 12561
+    只有第 0 拍; MAP00006 战场 12–16 播 12 拍、地图 14995 只播前 2 拍): 场景按长的那条烘焙, 用短序列的记成「只播开头 n 拍」
+    (prefix_maps / prefix_bfs: 编号 → n)。不是前缀关系的返回 False (调用处报错, 不硬猜)"""
+    a, b = e['aps'], aps
+    if len(b) < len(a) and a[:len(b)] == b:
+        e.setdefault(key, {})[who] = len(b)
+        return True
+    if len(b) > len(a) and b[:len(a)] == a:
+        # 新的更长: 换成主序列, 之前用短序列的都记成前缀
+        for m in e['maps']:
+            e.setdefault('prefix_maps', {}).setdefault(m, len(a))
+        for f in e.get('battlefields', []):
+            e.setdefault('prefix_bfs', {}).setdefault(f, len(a))
+        e['aps'] = b
+        return True
+    return False
+
+
 def scene_frames(game):
     """WLD 名 → {'maps': [地图号], 'aps': [逐拍帧号]} (同一场景被多张图用到时要求帧序列相同, 否则报错)"""
     acts = {4: open(os.path.join(game, 'ACT', 'all_map1.act'), 'rb').read(),
@@ -73,9 +92,10 @@ def scene_frames(game):
         name = 'MAP%05d' % (fr[0] % 3000)
         aps = [x[1][0] for x in ops if x[0] == 'AP']
         e = out.setdefault(name, {'maps': [], 'aps': aps})
-        if e['aps'] != aps:
+        if e['aps'] != aps and not _prefix(e, aps, 'prefix_maps', mid):
             raise ValueError(f'{name}: 地图 {mid} 的场景帧序列和 {e["maps"]} 不同')
         e['maps'].append(mid)
+    # BattleField.dat 两作布局相同 (黑龙读取 0x4704f0 ↔ 苍之涛 0x44c51d, 0x18 头 + 1000×40 名字 + 1000×0x308 记录)
     bf = open(os.path.join(game, 'ACT', 'BattleField.dat'), 'rb').read()
     for i in range(struct.unpack_from('<H', bf, 2)[0]):
         r0 = BF_REC0 + BF_STRIDE * i
@@ -89,7 +109,7 @@ def scene_frames(game):
         name = 'MAP%05d' % (fr[0] % 3000)
         aps = [x[1][0] for x in ops if x[0] == 'AP']
         e = out.setdefault(name, {'maps': [], 'aps': aps})
-        if e['aps'] != aps:
+        if e['aps'] != aps and not _prefix(e, aps, 'prefix_bfs', i + 1):
             raise ValueError(f'{name}: 战场 {i + 1} 的场景帧序列和地图 / 其他战场不同')
         e.setdefault('battlefields', []).append(i + 1)
     return out

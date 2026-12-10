@@ -21,6 +21,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gameid  # noqa: E402
 from act import read_index  # noqa: E402
 from wld import load_logical  # noqa: E402
 
@@ -31,7 +32,9 @@ class MapsDat:
         b = open(os.path.join(game, 'MAPS.DAT'), 'rb').read()
         base = struct.unpack_from('<H', b, 8)[0] * 16
         self.pool = b[base:]
-        self.offs = struct.unpack_from('<24I', self.pool, 0)
+        self.kind = gameid.detect(game)
+        # 段数: 苍之涛 24 (0x40406c 读到 +0x5c); 黑龙 26 (SWD4.exe 0x406953–0x406b56 读到 +0x68)
+        self.offs = struct.unpack_from('<%dI' % (26 if self.kind == 'swd4' else 24), self.pool, 0)
 
     def seg(self, i):
         o = self.offs[i]
@@ -56,8 +59,9 @@ class MapsDat:
             if cmd == 1:
                 out['money'] = struct.unpack_from('<h', s, p)[0]
                 p += 2
-            elif cmd == 2:
-                out['items'], p = self._u16list(s, p)
+            elif cmd == 2:   # 黑龙的初始化里有好几组 (SWD4.exe 0x407755 每组逐个加道具), 累加
+                lst, p = self._u16list(s, p)
+                out['items'] += lst
             elif cmd in (3, 4, 5):
                 out['equip'][cmd - 2], p = self._u16list(s, p)
             elif cmd in (7, 8, 9):
@@ -77,6 +81,8 @@ class MapsDat:
         """第 17 段: 土地神符 (道具 3902) 的事件表 (0x405142, 逆向确认)。
         记录 = Big5 地区名 + "%Q", u16 事件号, u16 地图号列表 (0xFFFF 结尾); 0xFFFF 开头的记录结束整段。
         当前地图在哪条记录的列表里就启动那条的事件, 都不在则「現在無法使用!!」。返回 {地图号: 事件号}"""
+        if self.kind == 'swd4':   # 黑龙第 17 段不是神符表 (SWD4.exe 0x408aa0: 按编号取 32 字节的行, 8 项累加机率), 没有这个功能
+            return {}
         s, p, out = self.seg(17), 0, {}
         while struct.unpack_from('<H', s, p)[0] != 0xFFFF:
             q = s.find(b'%Q', p)
@@ -108,6 +114,8 @@ class MapsDat:
         return out
 
     def encounter_zones(self):
+        if self.kind == 'swd4':
+            return self._encounter_zones_swd4()
         s, p, out = self.seg(7), 0, []
         while struct.unpack_from('<H', s, p)[0] != 0xFFFF:
             r = struct.unpack_from('<8HI', s, p)
@@ -118,19 +126,34 @@ class MapsDat:
             p += 20
         return out
 
+    def _encounter_zones_swd4(self):
+        """黑龙第 7 段 (SWD4.exe 0x408470, 对照苍之涛 0x404e72): 每条 0x12 字节, 没有概率组字段 —
+        u16 地图, u16 最小 xyz, u16 最大 xyz, u32 战场列表偏移 (同苍之涛, 相对数据池)。
+        概率组不在这里: 0x4085a1 直接用地图索引 (第 5 段) 的「遇敌」字段当组号 (第 6 段第 n−1 组, 格式同苍之涛)"""
+        s, p, out = self.seg(7), 0, []
+        while struct.unpack_from('<H', s, p)[0] != 0xFFFF:
+            r = struct.unpack_from('<7HI', s, p)
+            q = r[7] - self.offs[7]
+            n = struct.unpack_from('<H', s, q)[0]
+            out.append({'map': r[0], 'group': None, 'min': list(r[1:4]), 'max': list(r[4:7]),
+                        'battlefields': list(struct.unpack_from('<%dH' % n, s, q + 2))})
+            p += 0x12
+        return out
+
     def map_names(self):
-        s, p, out = self.seg(21), 0, {}
+        # 苍之涛第 21 段; 黑龙在第 23 段 (SWD4.exe 0x408f00 按地图号查名字, 读到 %Q; 它的第 21 段是 4 字节一条的别的表)
+        s, p, out = self.seg(23 if self.kind == 'swd4' else 21), 0, {}
         while struct.unpack_from('<H', s, p)[0] != 0xFFFF:
             k = struct.unpack_from('<H', s, p)[0]
             e = s.index(b'%Q', p + 2)
-            out[k] = s[p + 2:e].decode('big5', 'replace')
+            out[k] = gameid.text(s[p + 2:e])
             p = e + 2
         return out
 
 
 def scene_of(game, map_id):
     """MAP 头 +0x0a 场景 ACT → 该 ACT 动作 0 的 FR → WLD 文件名 (MAPxxxxx)"""
-    b = open(os.path.join(game, 'MAP', 'WLD%d.MAP' % map_id), 'rb').read()
+    b = open(os.path.join(game, 'MAP', 'WLD%05d.MAP' % map_id), 'rb').read()
     act, action = struct.unpack_from('<HH', b, 0x0a)
     return wld_of_act(game, act, action)
 
@@ -159,7 +182,7 @@ def wld_of_act(game, act, action=0):
 
 def map_boxes(game, map_id):
     """MAP 文件的事件框 (传送与剧情事件同一种记录)"""
-    b = open(os.path.join(game, 'MAP', 'WLD%d.MAP' % map_id), 'rb').read()
+    b = open(os.path.join(game, 'MAP', 'WLD%05d.MAP' % map_id), 'rb').read()
     n = struct.unpack_from('<I', b, 0x92)[0]
     out = []
     for i in range(n):
@@ -168,7 +191,7 @@ def map_boxes(game, map_id):
         mx = struct.unpack_from('<3f', b, o + 16)
         pos = struct.unpack_from('<3f', b, o + 32)
         ev = struct.unpack_from('<I', b, o + 48)[0]
-        name = b[o + 52:o + 84].split(b'\0')[0].decode('big5', 'replace')
+        name = gameid.text(b[o + 52:o + 84].split(b'\0')[0])
         out.append({'event': ev, 'pos': [round(x, 2) for x in pos], 'min': [round(x, 2) for x in mn],
                     'max': [round(x, 2) for x in mx], 'name': name})
     return out

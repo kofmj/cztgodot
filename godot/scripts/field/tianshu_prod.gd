@@ -298,6 +298,16 @@ func _bold(s: String, p: Vector2, size: int, col: Color) -> void:
 	m._text(s, p + Vector2(1, 0), size, col)
 
 
+## 原版数量: 字体 0xdd53c8 (20 号) 样式 0x10 (0x40d3d3 + 0x40c884), 颜色 调色板 24 [0xa84c90], 描边色 [+0x1290] = 0 (0x40c1f9 默认黑)。
+## 0x40c884 每个字形点写 2 像素 (x、x+1, 横向加粗); 0x40d3d3 先在四周写实心黑: 上 (x)、左 (x-1)、右 (x+2)、下 (x-1..x+2)。
+## 以前用 2 像素抗锯齿描边、不加粗, 描边发灰, 金字压在同色底条上看不清
+func _outlined(s: String, p: Vector2, size: int, col: Color) -> void:
+	for o in [Vector2(0, -1), Vector2(-1, 0), Vector2(2, 0), Vector2(-1, 1), Vector2(0, 1), Vector2(1, 1), Vector2(2, 1)]:
+		m._text(s, p + o, size, Color(0, 0, 0), Color(0, 0, 0, 0))
+	m._text(s, p, size, col, Color(0, 0, 0, 0))
+	m._text(s, p + Vector2(1, 0), size, col, Color(0, 0, 0, 0))
+
+
 func draw(delta: float) -> void:
 	_t += delta
 	var es := entries()
@@ -398,7 +408,7 @@ func _draw_qty(mp: Vector2) -> void:
 	m._img(ICON % (10 if Rect2(523, 247, 20, 25).has_point(mp) else 9), Vector2(523, 247))
 	m._img(BTN % (8 if dlg == 0 else 9), Vector2(433, 280))
 	m._img(BTN % (10 if dlg == 1 else 11), Vector2(515, 280))
-	m._text("%2d" % qty, Vector2(483, 247), 20, PAL24, Color(0, 0, 0))
+	_outlined("%2d" % qty, Vector2(483, 247), 20, PAL24)
 
 
 func _draw_single(_mp: Vector2) -> void:

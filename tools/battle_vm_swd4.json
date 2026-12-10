@@ -1,0 +1,396 @@
+{
+ "FIGTALK.GLL": {
+  "source": "SWD4.exe FightTalk 解释器 0x47e500 (分发 0x47e55d: 索引表 0x4801e6 → 跳转表 0x480112, 只有 0x01–0xd6; 其它 → 0x4800d8 报错)",
+  "slot": "槽位 n = 战场编号 n",
+  "ops": {
+   "0x0035": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "op_0035",
+    "status": "C",
+    "note": "SWD4 0x47f2a4: 黑龙特有, 无操作数, +2 后让出"
+   },
+   "0x0036": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "op_0036",
+    "status": "C",
+    "note": "SWD4 0x47f48f: 黑龙特有, 无操作数, +2 后让出"
+   },
+   "0x0017": {
+    "len": [
+     2,
+     0
+    ],
+    "types": "w",
+    "name": "start_battle",
+    "status": "C",
+    "note": "SWD4 0x47f088: 首次 [0x969424]=1,[0xa343f0]=1, 0x46ca40(w2) 排入 ATK Talk; 之后等 [0x969274]&0x4000000 且 0x94dfb8 三项检查都为 1 → 清标志, +4。只有 1 个操作数, 没有按先手类型选 w2/w4 (苍之涛 0x45b957/0x45c705 是 ww 按 [0x925a00]==2 选)"
+   },
+   "0x0014": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "play_battle_music",
+    "status": "C",
+    "note": "SWD4 0x47ef31: 播 [0x9693b8] (0x34 设) 指定的战斗音乐, 为 0 时用 2 (苍之涛默认 80); +2, 清 [0xa343f0]"
+   },
+   "0x0016": {
+    "len": [
+     4,
+     0
+    ],
+    "types": "d",
+    "name": "run_battle_turns",
+    "status": "C",
+    "note": "SWD4 0x47f02f: 首次 [0xa343f0]=1、[0x9692bc]=n; 之后只等 [0x9692bc]==0 就 +6 (苍之涛另要求 [0x9253bc]==0 没有行动在进行)"
+   },
+   "0x00fa": null,
+   "0x03e8": null,
+   "0x03e9": null,
+   "0x03ea": null,
+   "0x03eb": null,
+   "0x03ec": null,
+   "0x03ed": null,
+   "0x03ee": null,
+   "0x03ef": null,
+   "0x03f0": null,
+   "0x03f1": null,
+   "0x03f2": null,
+   "0x03f3": null,
+   "0x03f4": null,
+   "0x07d0": null,
+   "0x07d1": null,
+   "0x07d2": null,
+   "0x07d3": null,
+   "0x07d4": null,
+   "0x07d5": null,
+   "0x07d6": null,
+   "0x07d7": null,
+   "0x07d8": null,
+   "0x07d9": null,
+   "0x07da": null,
+   "0x07db": null,
+   "0x07dc": null,
+   "0x07dd": null,
+   "0x07de": null,
+   "0x07df": null,
+   "0x07e0": null,
+   "0x07e1": null,
+   "0x07e2": null,
+   "0x07e3": null,
+   "0x07e4": null,
+   "0x07e5": null,
+   "0x07e6": null,
+   "0x07e7": null,
+   "0x07e8": null,
+   "0x07e9": null,
+   "0x07ea": null,
+   "0x07eb": null,
+   "0x07ec": null,
+   "0x07ed": null,
+   "0x07ee": null,
+   "0x07ef": null
+  }
+ },
+ "ATK.GLL": {
+  "source": "SWD4.exe ATK 解释器 0x46cb80 (分发 0x46cc01: 跳转表 0x4702e6, 只有 0x00–0x54 和 0xffff; 其它 → 0x470278 不前进)",
+  "slot": "槽位 k = ATK 编号 k+1 (ObjDATA 键 0x3ED 动作脚本编号; 0x446f3b 取 [head + 编号*4 - 4])",
+  "ops": {
+   "0x0001": {
+    "len": [
+     4,
+     0
+    ],
+    "types": "r",
+    "name": "goto",
+    "status": "C",
+    "note": "SWD4 0x46cc50: 0x470440(ctx, [p+2]+2) → 指针 += rel+2 (目标=字段地址+rel); 苍之涛无此指令",
+    "jumps": [
+     [
+      2,
+      "fld"
+     ]
+    ]
+   },
+   "0x0010": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "wait_mark_any",
+    "status": "C",
+    "note": "SWD4 0x46dfeb: 等 [0x969290] 任一位 0x10000000/0x80000000/0x40000000 置位, 然后整个清 0, +2 (苍之涛 0x449ea4 只等 [0x925228] 的 0x80000000)。[0x969290] 由单位逐帧状态函数 (0x465760 分支: 0x4554e0/0x4556f0 等的返回值, 0x4657af/0x465803/0x4662c2/0x466134) 写入。黑龙数据用了 501 次; 黑龙没有 0x76/0x77"
+   },
+   "0x0013": {
+    "len": [
+     2,
+     0
+    ],
+    "types": "w",
+    "name": "wait_anim",
+    "status": "C",
+    "note": "SWD4 0x46e302: n>0 等动画对象 (0x470470) +0xb0 ≥ n; n=0 等 +0xc0 bit0。不像苍之涛 0x44a09f 那样把 +0xa4/+0xa6 定在第 n 帧"
+   },
+   "0x0036": {
+    "len": [
+     6,
+     0
+    ],
+    "types": "www",
+    "name": "set_afterimage",
+    "status": "C",
+    "note": "SWD4 0x46f187: 0x45c920(施法者, w2,w4,w6), 前进 8 (苍之涛 10 字节 wwwcccc)"
+   },
+   "0x003b": {
+    "len": [
+     5,
+     0
+    ],
+    "types": "ccccc",
+    "name": "weapon_trail",
+    "status": "C",
+    "note": "SWD4 0x46f944 → 0x45c970(b2..b6): 单位 +0x18a7..+0x18ab = 5 个字节, 并无条件置 +0x1868=1、+0x1864=1 (苍之涛按第 1 字节是否为 0 开/关)"
+   },
+   "0x0043": {
+    "len": [
+     4,
+     0
+    ],
+    "types": "r",
+    "name": "if_caster_461090_goto",
+    "status": "C",
+    "note": "SWD4 0x46fc62: [ctx+0x20] 对象 0x461090()==1 则跳转, 否则 +6",
+    "jumps": [
+     [
+      2,
+      "fld"
+     ]
+    ]
+   },
+   "0x0047": {
+    "len": [
+     4,
+     0
+    ],
+    "types": "r",
+    "name": "if_caster_info_b35_goto",
+    "status": "C",
+    "note": "SWD4 0x46fde8: 0x45f580(施法者, buf) 成功且 buf[0x31]==1 则跳转, 否则 +6",
+    "jumps": [
+     [
+      2,
+      "fld"
+     ]
+    ]
+   },
+   "0x0048": {
+    "len": [
+     4,
+     0
+    ],
+    "types": "r",
+    "name": "if_caster_info_b35_zero_goto",
+    "status": "C",
+    "note": "SWD4 0x46fe42: 0x45f580 成功且 buf[0x31]==0 则跳转, 否则 +6",
+    "jumps": [
+     [
+      2,
+      "fld"
+     ]
+    ]
+   },
+   "0x004b": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "set_96a618",
+    "status": "C",
+    "note": "SWD4 0x46ff53: [0x96a618]=1, +2, 让出本帧"
+   },
+   "0x004d": {
+    "len": [
+     4,
+     0
+    ],
+    "types": "ww",
+    "name": "wait_4c1b40",
+    "status": "C",
+    "note": "SWD4 0x46ff9d: 0x4c1b40(w2,w4,0)==1 才 +6, 否则停在本条 (等待)"
+   },
+   "0x004e": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "recall_guards",
+    "status": "C",
+    "note": "SWD4 0x46ffdd → 0x46aea0: 收回全部护驾 (活着的 +0x187c 单位把 [0x94db10+2k] 写回护驾表 +0x5c 并清; 非剧情客串的 +0x187c 单位 0x461cc0 + 0x458860 出列; [0x9693a0] −= [0x9693a4], aa = a4 = 0), +2 后同帧继续"
+   },
+   "0x0052": {
+    "len": [
+     4,
+     0
+    ],
+    "types": "r",
+    "name": "if_caster_187c_goto",
+    "status": "C",
+    "note": "SWD4 0x4701cf: 施术者 0x4578d0() (= +0x187c) ==1 则跳转; 否则 +6 并让出 (苍之涛读 +0x19ec)",
+    "jumps": [
+     [
+      2,
+      "fld"
+     ]
+    ]
+   },
+   "0x0054": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "set_9253dc",
+    "status": "P",
+    "note": "SWD4 0x470258: [0x969440]=1, +2, 让出 (0x49 震屏会清它; 对应苍之涛 0x9253dc)"
+   },
+   "0x0064": null,
+   "0x0066": null,
+   "0x0067": null,
+   "0x0068": null,
+   "0x0069": null,
+   "0x006a": null,
+   "0x006b": null,
+   "0x006c": null,
+   "0x006d": null,
+   "0x006e": null,
+   "0x006f": null,
+   "0x0070": null,
+   "0x0071": null,
+   "0x0072": null,
+   "0x0073": null,
+   "0x0074": null,
+   "0x0075": null,
+   "0x0076": null,
+   "0x0077": null,
+   "0x0078": null,
+   "0x0079": null,
+   "0x007a": null,
+   "0x007b": null,
+   "0x007c": null,
+   "0x007d": null,
+   "0x007e": null,
+   "0x007f": null,
+   "0x0080": null,
+   "0x0081": null,
+   "0x0082": null,
+   "0x0083": null,
+   "0x0084": null,
+   "0x0085": null,
+   "0x0086": null,
+   "0x0087": null,
+   "0x0088": null,
+   "0x0089": null,
+   "0x008a": null,
+   "0x008b": null,
+   "0x008c": null,
+   "0x008d": null,
+   "0x008e": null,
+   "0x008f": null,
+   "0x0090": null,
+   "0x0091": null,
+   "0x0092": null,
+   "0x0093": null,
+   "0x0094": null,
+   "0x0095": null,
+   "0x0096": null,
+   "0x0097": null,
+   "0x0098": null,
+   "0x0099": null,
+   "0x03e8": null,
+   "0x03e9": null,
+   "0x03ea": null,
+   "0x03eb": null,
+   "0x03ec": null,
+   "0x03ed": null,
+   "0x03ee": null,
+   "0x03ef": null,
+   "0x03f0": null,
+   "0x03f1": null,
+   "0x03f2": null,
+   "0x03f3": null,
+   "0x03f4": null,
+   "0x0006": {
+    "len": [
+     6,
+     0
+    ],
+    "types": "www",
+    "name": "sw_particle_at_targets",
+    "status": "C",
+    "note": "SWD4 0x46d38b: 粒子系统 (0x94d7e8 → 0x4c9ac0 → 0x4c2b10 → Act/Effect.dat 第 w2−1 条, 同苍之涛布局), 不是 ACT 特效。[0x969c14]==1 (0x4691a0 结算时最后一个目标落空置 1、命中清 0) → 清 0、整条跳过 (不清偏移)。ctx+0xc (0x04) → 只放一个, 位置 = (0,0,0) + 0x34 偏移; 否则每个目标 (跳过 +0x183a&2 且 +0x1878 倒下的) 一个: x/z = 目标位置 + 偏移, y = [0x96a624] (0x50) ? 目标位置 y : 0x451860 (位置 y + 包围盒顶×缩放/2) 再 + 偏移 y。w4/w6 非 0 时写系统 +0xe6/+0xe8; 系统 +0x7c > 0 时改为 0x4686d0 的结果 (未做)。之后 [0x96a624] 和 0x34 偏移清 0, 本帧结束"
+   },
+   "0x0007": {
+    "len": [
+     6,
+     0
+    ],
+    "types": "www",
+    "name": "sw_particle_at_caster",
+    "status": "C",
+    "note": "SWD4 0x46d756: 同 0x06, 位置取施术者 (y 同样看 [0x96a624]), 系统 +0x7c 置 0; 之后 [0x96a624] 和偏移清 0, 本帧结束 (没有 [0x969c14] 判断)"
+   },
+   "0x0012": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "sw_wait_pose_end",
+    "status": "C",
+    "note": "SWD4 0x46e2d7: 等施术者 +0xd4 位 0 (0x45c6b0, 当前动作播到结束标记) 才 +2, 本帧结束"
+   },
+   "0x0050": {
+    "len": [
+     0,
+     0
+    ],
+    "types": "",
+    "name": "sw_particle_keep_y",
+    "status": "C",
+    "note": "SWD4 0x470062: [0x96a624] = 1 → 下一条 0x06 / 0x07 的 y 用位置 y, 不换成身体中点 0x451860 (0x46d59b / 0x46d7a7), 用后清 0; +2, 本帧结束"
+   },
+   "0x000c": {
+    "len": [
+     8,
+     0
+    ],
+    "types": "wwww",
+    "name": "sw_particle_attach_caster",
+    "status": "C",
+    "note": "SWD4 0x46e074: 粒子系统 w2 (0x4c9ac0) 建在施术者位置 (0x4519b0, 不加偏移、不换中点), w6/w8 非 0 写 +0xe6/+0xe8, +0x7c = 0, 开始; 0x45c5b0 挂进施术者槽 w4 (+0x1948[w4], 槽里原有的先 0x4c5720(0) 停发射)。单位每帧 (0x4534ea) 把发射点移到模型挂点 marker(w4+1) (0x430e90 按 (槽+1)<<24 找段, 0x4c56a0)。+10, 同帧继续"
+   },
+   "0x000d": {
+    "len": [
+     2,
+     0
+    ],
+    "types": "w",
+    "name": "sw_particle_detach_caster",
+    "status": "C",
+    "note": "SWD4 0x46e185 → 0x45c640: 施术者槽 w2 的粒子系统 0x4c5720(0) (+0x14 持续发射清 0, 已生成的粒子飞完), 槽清 0; +4, 本帧结束"
+   }
+  }
+ }
+}

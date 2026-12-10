@@ -26,6 +26,10 @@ var music_fade := 0
 var next_event := -1             # call_event 转入的事件
 var stopped := false
 var trace := false
+## 黑龙 0x74 add_text_list 的文字表 (全局 [0xa35588], 计数 [0xa35cbc]; 事件结束清计数)
+static var text_list: Array = []
+static var text_list_n := 0
+var path_cam_h := 0.0            # 黑龙 0xab → 下一条 0x89 的镜头跟随高度 [0x55ecf0]
 var _steps := 0
 
 
@@ -74,10 +78,13 @@ func _actor(id: int) -> FieldActor:
 	return field.actor(id)
 
 
-func _cam_wait() -> void:
+func _cam_wait(channel := -1) -> void:
 	if cam_nowait:
 		if not cam_batch:
 			await field.get_tree().process_frame
+		return
+	if channel >= 0 and State.is_swd4():
+		await _wait_until(func(): return field.cam.channel_arrived(channel), 15.0)
 		return
 	await _wait_until(func(): return field.cam.arrived(), 15.0)
 
@@ -107,6 +114,13 @@ func _exec(ins: Array) -> void:
 		# 唯一例外: 7294 进曲沃城的分支后面紧跟「不能离开」分支, 落下去会把主角往离宫入口的坐标走
 		# 原版字节里没找到停在这里的机制, 这一处是有意偏离, 未与原版对照
 		stopped = true
+		return
+	if op in Sw4Facility.OPS and State.is_swd4():   # 黑龙 0x122–0x125: 天书设施链表 [0xedf884] 的槽位 (见 Sw4Facility)
+		var sj := Sw4Facility.event_op(op, a)
+		if sj >= 0:
+			_jump(sj)
+		return
+	if State.is_swd4() and await _exec_swd4(op, a):   # 黑龙先查 (IGNORED 里有几条黑龙要做的, 见 _exec_swd4)
 		return
 	if op in IGNORED:
 		return
@@ -162,6 +176,8 @@ func _exec(ins: Array) -> void:
 		"set_act":
 			var ac := _actor(int(a[0]))
 			if ac:
+				if State.is_swd4():
+					ac.flags |= 0x20   # 黑龙 0x14 (0x40b521): 在场时 +0x1a4 |= 0x20, ACT 交给逻辑循环推进 (FieldActor._act_frozen)
 				ac.set_act(int(a[1]))
 			State.actor_rec(int(a[0])).act = int(a[1])
 		"set_pose":
@@ -238,7 +254,13 @@ func _exec(ins: Array) -> void:
 		"set_floor":
 			field.minimap.set_floor(int(a[0]))
 		"fade":
+			# 黑龙 (0x410988 / 0x410b33): 初始化那一帧和到达目标那一帧都让出, 比苍之涛 (0x407080 同帧继续) 前后各多 1 帧
+			var extra: bool = Game.profile.get("fade_yield", false)
+			if extra:
+				await field.get_tree().create_timer(FieldActor.TICK).timeout
 			await field.fade(int(a[0]), Color(a[1] / 255.0, a[2] / 255.0, a[3] / 255.0), int(a[4]), int(a[5]))
+			if extra:
+				await field.get_tree().create_timer(FieldActor.TICK).timeout
 		"camera_control":
 			field.cutscene = int(a[0]) == 1
 			State.set_flag(8051, field.cutscene)
@@ -270,13 +292,13 @@ func _exec(ins: Array) -> void:
 			cam_nowait = false
 		"camera_target":
 			field.cam.set_target(Vector3(a[0], a[1], a[2]))
-			await _cam_wait()
+			await _cam_wait(0)
 		"camera_angle":
 			field.cam.set_angles(float(a[0]), float(a[1]), float(a[2]), int(a[3]))
-			await _cam_wait()
+			await _cam_wait(1)
 		"camera_distance":
 			field.cam.set_distance(float(a[0]))
-			await _cam_wait()
+			await _cam_wait(2)
 		"camera_target_actor":
 			var ac14 := _actor(int(a[1]))
 			if ac14:
@@ -384,17 +406,26 @@ func _exec(ins: Array) -> void:
 			var ac3 := _actor(int(a[0]))
 			if ac3:
 				ac3.flags &= ~0x8
+			elif State.is_swd4():
+				field.rec_flag(int(a[0]), 0x8, false)   # 黑龙 0x40ce7b: 不在场只改常驻表 +0x16 (0x4955e0(id, 8, 0)); 例 事件 240 把姬良搬到古墓 13004 后清 0x8
 		"set_actor_flag3":   # 0x25: 置角色标志 0x8 (不画模型, 0x477fda), 同时释放角色身上的特效
 			var af := _actor(int(a[0]))
 			if af:
 				af.flags |= 0x8
 				af.clear_er()   # 0x40667b → 0x46e16a
+			elif State.is_swd4():
+				field.rec_flag(int(a[0]), 0x8, true)   # 黑龙 0x40cd7c: 不在场只改常驻表 (0x4955e0(id, 8, 1))
 			field.clear_actor_anis(int(a[0]))
 		"set_collision":   # 0x2d (0x406a11, 逆向确认): w = 0 → 置 0x40 (移动不贴地面、不查阻挡, 0x468a89), 否则清 0x40
 			# (另把网格格子中心记进实例, 只在事件框触发时用到; 格子占用表从没写入过, 是死代码)
 			var ac := _actor(int(a[0]))
 			if ac:
 				ac.flags = (ac.flags | 0x40) if int(a[1]) == 0 else (ac.flags & ~0x40)
+			# 黑龙 (SWD4.exe 0x40dc80): 同 0x2e, 在场时改实例 +0x1a4 位 0x40, 并且总写常驻表 0x4955e0(id, 0x40, w == 0);
+			# 不在场只写常驻表。例 机关山 2 楼升降梯 708: 关碰撞 → change_map 到 13036 → 关着碰撞下降到 y 2013 再走出去;
+			# 以前只改实例, 换图后主角重建丢了 0x40, 下降那步贴不到地面停在 y 2269, 走出电梯后悬空 (脚下没有碰撞地面)。苍之涛照旧只改实例
+			if State.is_swd4():
+				field.rec_flag(int(a[0]), 0x40, int(a[1]) == 0)
 		"set_actor_flag_80":   # 0x97 (0x408ca2): 置 / 清标志 0x80 (和 0x40 一起时不打地面下射线, 见 field._map_move)
 			var a80 := _actor(int(a[0]))
 			if a80:
@@ -403,6 +434,11 @@ func _exec(ins: Array) -> void:
 			var ag := _actor(int(a[0]))
 			if ag:
 				ag.flags = (ag.flags | 0x4) if int(a[1]) else (ag.flags & ~0x4)
+			# 黑龙 (SWD4.exe 0x40e02a): 在场时实例 +0x1a4 位 0x4 置 / 清, 且两种情况都写常驻表 +0x16 (0x4955e0(id, 4, w≠0)),
+			# 不在场只写常驻表 —— 位 0x4 = 不挡路 (地图角色碰撞跳过)。例 地裂迷宫 13028 机关 5525 / 5526 给石块 5529 / 5530 置位后
+			# 才通; 以前只改实例, 出图再进石块又挡路, 而机关旗标 3141 / 3142 已置、再按什么都不做 → 永远过不去。苍之涛照旧只改实例
+			if State.is_swd4():
+				field.rec_flag(int(a[0]), 0x4, int(a[1]) != 0)
 		"actor_path_to":   # 0x89: 给角色加一段走到 (x,y,z) 的路径
 			var ap := _actor(int(a[0]))
 			if ap:
@@ -473,3 +509,241 @@ func _exec(ins: Array) -> void:
 			if not field.warned_ops.has(op):
 				field.warned_ops[op] = true
 				push_warning("事件指令未实现: %s (事件 %d)" % [op, eid])
+
+
+## 对白 %F<一位数字> (0x48b1e4): 计数为 0 时什么都不插; 序号 < 计数时插入该项 (到 '.' 为止, 原版 %Q 存成 '.'); 显示时一次展开 (原版每帧重画时取)
+func _expand_text_list(t: String) -> String:
+	var out := ""
+	var i := 0
+	while i < t.length():
+		if t[i] == "%" and i + 2 < t.length() and t[i + 1] == "F" and t[i + 2].is_valid_int():
+			var k := int(t[i + 2])
+			if text_list_n > 0 and k < text_list_n and k < text_list.size():
+				out += str(text_list[k])
+			i += 3
+			continue
+		out += t[i]
+		i += 1
+	return out
+
+
+## 黑龙 (SWD4.exe) 和苍之涛语义不同、或苍之涛没用到的指令; 处理了返回 true。地址见各条 (对照 scratchpad 逆向报告 taskD/reA、reB)
+func _exec_swd4(op: String, a: Array) -> bool:
+	match op:
+		"end":   # 0xffff (0x4171c4): 收尾时复位发起者朝向 / 各角色动作 (field.swd4_script_end), 清文字表计数 [0xa35cbc] (0x417265)
+			field.swd4_script_end(owner)
+			text_list_n = 0
+			stopped = true
+		"play_actor_action":   # 0xa8 (0x40f9f9, a w w): 在场: 清挂点粒子 (0x49aec0), 动画块清零 (保留 ACT +0x294), +0x296 = 动作, +0x1a4 |= 0x20,
+			# +0x178 = 下一个动作 | 0x8000 (播完 2O 后 0x4970b4 换过去); 不在场: 常驻表记录 +8 = 动作 (0x495840)
+			var pa := _actor(int(a[0]))
+			if pa:
+				pa.clear_er()
+				pa.flags |= 0x20
+				pa.play(int(a[1]))
+				pa.next_pose = int(a[2])
+			else:
+				State.actor_rec(int(a[0])).pose = int(a[1])
+		"set_pose":   # 0x15 (0x40b631): 黑龙另清 +0x178 (0x40b7ac, 0xa8 记的下一个动作作废), 其余同苍之涛
+			var sp := _actor(int(a[0]))
+			if sp:
+				sp.next_pose = -1
+				sp.flags |= 0x20   # 0x40b780: 在场时 +0x1a4 |= 0x20 (FieldActor._act_frozen)
+			return false
+		"set_anim_speed":   # 0x16 (0x40b8d2): 在场时动画块 +0x7c |= 1, +0xaa = +0xac = w (每帧 w+1 tick, 换动作保留); 不在场报错
+			var sa := _actor(int(a[0]))
+			if sa:
+				sa.set_frame_hold(int(a[1]))
+		"play_effect_at_actor":   # 0x9a (0x40ec5b): 角色位置 (+0x1bc..) + 偏移 [0x55ece0..e8] 开粒子系统 w, 然后偏移清零。偏移由 0x99 设, 黑龙剧本没用 0x99
+			var ea := _actor(int(a[0]))
+			if ea:
+				field.spawn_particles_at(int(a[1]), ea.gpos)
+		"set_camera_fov":   # 0x86 (0x414e88): [0x529c7c] = w = 远裁剪面 (0x49a2b0 等每帧重建投影 0x4265b0 的 far 参数); 当帧按 far 50000 重建, 下一帧又用 w
+			field.cam.view_dist = float(a[0])
+		"set_screen_color":   # 0x34 (0x410832): 场景绘制色 = (R, G, B), alpha FF
+			field.set_world_tint(Color8(int(a[0]) & 0xff, int(a[1]) & 0xff, int(a[2]) & 0xff))
+		"set_actor_scale":   # 0xa5 (0x40f7e7, a d): +0x1dc = d / 100 (d ≠ 0), 写缩放表; 显示倍数 1 + k
+			field.set_actor_scale(int(a[0]), float(a[1]) / 100.0)
+		"actor_move_to":   # 0x6e (0x413215, a x y z v0 w): 抛物线移到 (x, y, z), 见 FieldActor.start_arc; w > 0 时 [0x55ecb8] = 该角色, 镜头注视它
+			# (w = 0 时 [0x55ecb8] = 0 = 角色槽 0 跟镜头, 剧本里槽 0 从不被这条移动, 这里不做)
+			var ma := _actor(int(a[0]))
+			if ma:
+				ma.start_arc(Vector3(a[1], a[2], a[3]), float(a[4]))
+				ma.arc.cam = int(a[5]) > 0
+		"if_actor_stopped_goto":   # 0x70 (0x4134b6): +0x1a4 没有 0x1000000 (不在 0x6e 移动中) 就跳。原版不检查角色是否在场
+			var sa2 := _actor(int(a[0]))
+			if sa2 == null or not (sa2.flags & 0x1000000):
+				_jump(int(a[1]))
+		"if_actors_collide_goto":   # 0x71 (0x413550): 0x492f70(A, 0,0,0, B) = 两者 XB 盒 (乘 1+缩放、转到朝向) 外包盒严格重叠 (0x41efc0);
+			# 碰到: 两者清 0x1000000、清 +0xb4 起 0x6c 字节 (抛物线块), 跳转
+			var c1 := _actor(int(a[0]))
+			var c2 := _actor(int(a[1]))
+			if c1 and c2 and field.box_overlap(field.actor_box(c1), field.actor_box(c2)):
+				for c in [c1, c2]:
+					c.flags &= ~0x1000000
+					c.arc = {}
+				_jump(int(a[2]))
+		"set_move_params":   # 0x72 (0x4136d7): [0x55ecc0/c8/d0/d8] = x0, z0, x1, z1, [0x55ed00] = 第 5 个; = 1 时主控 (0x8000) 限制在矩形内 (0x4926eb)
+			field.move_box = [float(a[0]), float(a[1]), float(a[2]), float(a[3])] if int(a[4]) == 1 else []
+		"if_actor_var_le_goto":   # 0x130 (0x416e33): 在场角色的变量 (+0x16e + 2·n, 无符号) ≤ 值 就跳; 不在场报错不跳
+			if _actor(int(a[0])) and State.actor_var(int(a[0]), int(a[1])) <= int(a[2]):
+				_jump(int(a[3]))
+		"add_text_list":   # 0x74 (0x413bca): 文字表 10 项 × 20 字节 [0xa35588], 计数 [0xa35cbc] 到 10 回 0; 内容 "0" 清空整表。对白 %F<n> 取第 n 项 (0x48b1e4)
+			if str(a[0]) == "0":
+				text_list.clear()
+				text_list_n = 0
+			else:
+				while text_list.size() <= text_list_n:
+					text_list.append("")
+				text_list[text_list_n] = str(a[0])
+				text_list_n = (text_list_n + 1) % 10
+		"text":   # 0x0a: 带 %F<n> 时先展开 (文字表第 n 项, n < 计数时; 0x48b22b), 再交给通用的 text
+			if not str(a[10]).contains("%F"):
+				return false
+			var a2 := a.duplicate()
+			a2[10] = _expand_text_list(str(a[10]))
+			await _exec([0, "text"] + a2)
+		"set_actor_flag_200000":   # 0xa0 (0x40f178): +0x1a4 |= 0x200000 (路径走动不转向, FieldActor.NO_TURN_WALK); 路径走完清 (0x494ae3)
+			var fa := _actor(int(a[0]))
+			if fa:
+				fa.flags |= 0x200000
+		"set_actor_flag5", "set_actor_flag_1000":   # 0x2b (0x40d9b2) +0x1a4 位 0x20 / 0x8d (0x40e1c4) 位 0x1000 (交谈不转身、事件结束不复位动作);
+			# w ≠ 0 置位, 0 清位; 实例和常驻表 +0x16 (0x4955e0) 都改, 不在场只改常驻表
+			var mask := 0x20 if op == "set_actor_flag5" else 0x1000
+			var on := int(a[1]) != 0
+			var fb := _actor(int(a[0]))
+			if fb:
+				fb.flags = (fb.flags | mask) if on else (fb.flags & ~mask)
+			field.rec_flag(int(a[0]), mask, on)
+		"set_actor_flag_1a8", "clear_actor_flag_1a8":   # 0x87 (0x414f11) 置 / 0xaa (0x40fc71) 清 +0x1a8 bit0 (事件结束不复位);
+			# 不在场时两条都是常驻表记录 +4 |= 1 (0x495920(id, 1), 原版如此)
+			var fc := _actor(int(a[0]))
+			if fc:
+				fc.st1a8 = (fc.st1a8 | 1) if op == "set_actor_flag_1a8" else (fc.st1a8 & ~1)
+				State.actor_rec(int(a[0])).st1a8 = fc.st1a8
+			else:
+				field.rec_state_set(int(a[0]))
+		"set_self_flag_66d":   # 0x9f (0x40f0b0): 发起者 (VM +0x17c) 的 +0x66d = 低字节 (1 平滑转回 / 0 直接转回 / 其它不转, 见 swd4_script_end)
+			var oa := _actor(owner)
+			if oa:
+				oa.flag_66d = int(a[0]) & 0xff
+		"reset_frame_rate":   # 0x88 (0x415049): 清旗标 8012, [0x529c24..2c] = 5.0 (主控每帧移动量, 每帧移动时重算), [0x529c30] = 8.0 (路径速度), 35 帧/秒
+			State.set_flag(8012, false)
+			move_speed = 8.0
+		"sync_player_angle":   # 0xa6 (0x40f936): [0xcae150] = 1, 主控 +0x1ac = +0x1b0; 之后走动朝向固定, 停下解除
+			if field.player:
+				field.heading_lock = field.player.facing
+		"player_free":   # 0x3b (0x410c1c): w ≠ 0 → [0xac5278] |= 4 并清主控 +0x1a4 bit31 (事件中可走); 0 → 清 bit2
+			field.player_free = int(a[0]) != 0
+		"camera_angle_mode":   # 0x4c (0x411a56 → 0x483680): 角度通道插值方式 (+0x2c), 记 [0xac52b4]
+			field.cam.set_mode(1, int(a[0]))
+		"camera_distance_mode":   # 0x4d (0x411ab8 → 0x4836e0): 距离通道插值方式 (+0x38), 记 [0xac52b8]
+			field.cam.set_mode(2, int(a[0]))
+		"wait_signal_8f":   # 0x8f (0x40e74a, b b w): 第二层黑色遮罩 alpha a → b, 每帧 c; 等到达
+			await field.overlay_fade(int(a[0]) & 0xff, int(a[1]) & 0xff, float(a[2]))
+		"nop_stub":   # 0x68 (0x413135 → 0x41d810 空函数)
+			pass
+		"actor_path_to":   # 0x89 (0x4150cd, a x y z w w w): 路径速度 [0x529c30]; 走完动作 = 第 5 个、朝向 = 第 6 个 (第 7 个 = 1 平滑转);
+			# 0xab 设过 [0x55ecf0] 时路径标志 |= 2: 走动中镜头注视点 = 角色位置 + (0, 值, 0) (0x49515e), 用后清 0
+			var pp := _actor(int(a[0]))
+			if pp:
+				pp.walk_to(Vector3(a[1], a[2], a[3]), move_speed)
+				pp.path_end_pose = int(a[4])
+				pp.path_end_facing = float(a[5])
+				pp.path_end_smooth = int(a[6]) == 1
+				if path_cam_h != 0.0:
+					field.cam.set_follow(pp, Vector3(0, path_cam_h, 0))
+					pp.set_meta("path_cam", true)
+			path_cam_h = 0.0
+		"set_path_speed":   # 0xab (0x40fdae): [0x55ecf0] = w (下一条 0x89 的镜头跟随高度, 见上; 第 2 个操作数不读)
+			path_cam_h = float(a[0])
+		"set_facing":   # 0x18 (0x40bb02): w = 1 平滑转身 (带 0x2000 的角色转动中播动作 8), 0 直接写当前 / 目标角度
+			var ac := _actor(int(a[0]))
+			if ac:
+				if int(a[2]) == 1:
+					ac.turn_smooth(float(a[1]), 0x2000)
+				else:
+					ac.turn_t = -1.0
+					ac.set_facing(float(a[1]))
+			State.actor_rec(int(a[0])).facing = float(a[1])
+		"look_at":   # 0x76 (0x413dda): 角度同苍之涛; w = 1 平滑 (0x2000 或 0x8000 播动作 8); 黑龙没有 0x46a–0x473 机关分支
+			var a1 := _actor(int(a[0]))
+			var a2 := _actor(int(a[1]))
+			if a1 and a2:
+				var d := a2.gpos - a1.gpos
+				if absf(d.x) + absf(d.z) >= 0.01:
+					if int(a[2]) == 1:
+						a1.turn_smooth(FieldActor.facing_of(d), 0x2000 | 0x8000)
+					else:
+						a1.turn_t = -1.0
+						a1.set_facing(FieldActor.facing_of(d))
+		"turn_actor_by":   # 0x83 (0x4147f3, a d w): 重启当前动作; 目标角度 = fmod(目标角度 +0x1b4 + d, 360); w = 1 平滑
+			var at := _actor(int(a[0]))
+			if at:
+				var base := at.turn_t if at.turning() else at.facing
+				var tgt := fposmod(base + float(a[1]), 360.0)
+				at.play(at.pose)
+				if int(a[2]) == 1:
+					at.turn_smooth(tgt, 0x2000)
+				else:
+					at.turn_t = -1.0
+					at.set_facing(tgt)
+		"wait_turn":   # 0x77: 等 +0x1a4 的转动位 (0x40000) 清掉
+			var aw := _actor(int(a[0]))
+			if aw:
+				await _wait_until(func(): return not aw.turning(), 20.0)
+		"set_actor_flag31", "clear_actor_flag31":   # 0x21 / 0x22 (0x40c813 / 0x40c8e2): +0x1a4 bit31, 同苍之涛
+			var af := _actor(int(a[0]))
+			if af:
+				af.flags = (af.flags | 0x80000000) if op == "set_actor_flag31" else (af.flags & ~0x80000000)
+		"set_reg0":   # 0x95 (0x40eb14): 全局寄存器 0 [0xb3e940] (随存档); 战斗开始 0x463564 非 0 就用它当客串友军
+			State.regs[0] = int(a[0])
+			State.guest_obj = int(a[0])
+		"if_item_goto":   # 0x118 (0x416609 → 0x495d30): 背包 ≥ n 跳; n == 1 时 3 名队员 × 8 格装备里有也算 (苍之涛 2 人)
+			var it := int(a[0])
+			var hit := State.item_count(it) >= int(a[1])
+			if not hit and int(a[1]) == 1:
+				for mid in State.SWD4_SLOTS:
+					if (State.equip.get(mid, []) as Array).has(it):
+						hit = true
+			if hit:
+				_jump(int(a[2]))
+		"artifact_exp_all":   # 0xad (0x40feba → 0x49b170): 3 名队员装备第 4、5 格的法宝记录修练等级 +0x12 += w (见 Sw4Artifact.event_add_level)
+			Sw4Artifact.event_add_level(int(a[0]))
+		"play_video":   # 0x5a (0x4124b4): 开播前记下当前音乐、立刻停掉 (0x500e20(4,1,0)); 播完从头重放原来那首 (续播位置未确认)
+			var mf: String = Game._music_file
+			Game.stop_music(0.0)
+			await field.play_video(str(a[0]))
+			if mf != "":
+				Game._music_file = ""
+				Game.play_music(mf, 0.0)
+		"game_clear_save":   # 0xa9 (0x40fc1e): 只置 [0xc0f67a] = 1 并写 fame.dat (0x471220), 不回标题 (苍之涛还清两块记录)
+			Sw4Fame.clear = 1
+			Sw4Fame.write_file()
+		"camera_eye_pos":   # 0x48 (0x411858): 地图标志 0x100 时眼睛 = (x, 主角 y + 1400, z) 并记成固定机位; 否则直接设
+			var e := Vector3(a[0], a[1], a[2])
+			if field.map_flags() & 0x100 and field.player:
+				e.y = field.player.gpos.y + float(Game.profile.get("eye_rise", 1400.0))
+				field.fixed_eye = e
+			field.cam.set_eye(e)
+		"camera_eye_mode":   # 0x4e: 机位插值方式 (+0x44); 插值速率 (0x41f120) 未确认, 现在一律瞬切
+			field.cam.eye_mode = int(a[0])
+		"save_view_state":   # 0xa2 (0x40f32d)
+			field.save_view_state()
+		"restore_view_state":   # 0xa3 (0x40f436)
+			await field.restore_view_state()
+		"wait_flag_a83cec":   # 0xa4 (0x40f750 → 0x49ec10): 怪物召唤界面 (MAPS.DAT 第 24 段, 旗标 8015 期间主角不动), 关了才前进
+			var sm := SummonSwd4.new()
+			sm.field = field
+			field.add_child(sm)
+			await sm.closed
+		"nop_a7":   # 0xa7 (0x40f9a6): 0x471a50(1, 1, 0) — 装着 x41a 0x37 法宝的队员成长计数 +1 并结算 (Sw4Artifact)
+			Sw4Artifact.count(1, 1, 0)
+		"op_00c7":   # 0xc7 (0x41592d → 0x488e90(w)): 模式 11 大地图选点 (WorldMapSwd4); 剧本里 0xc7 之后都只有 return
+			var wm_ev: int = await WorldMapSwd4.run(field, int(a[0]))
+			if wm_ev > 0:
+				next_event = wm_ev   # 0x489685: 角色 0xff01 执行节点事件 (7360…)
+				stopped = true
+		_:
+			return false
+	return true

@@ -3,7 +3,7 @@
 # 下一段从该存档继续; 卡住 / 超时存到 80+段号。用法: tools/autoplay_chapters.sh [起始段号 1..10] [起始存档位]   日志: out/ap/stageN.log
 GD=/Applications/Godot-stable.app/Contents/MacOS/Godot
 cd "$(dirname $0)/../godot"
-COMMON=(--sd --autoplay --speed=4 --auto-battle --auto-advance=0.05 --no-encounter --ap-limit=5400)
+COMMON=(--sd --autoplay --speed=4 --auto-battle --auto-advance=0.05 --no-encounter --no-voice --ap-limit=5400)
 # SNAP=目录: 顺便录剧情快照 (每个事件第一次执行前的存档状态 + 在场角色, 编辑器按真实剧情顺序浏览 / 播放预览用)。
 # 每段先录到 $SNAP/.stageN (快照文件已存在就不写, 所以不能直接录进正式目录: 失败那次留下的会挡住跑通那次的),
 # 这段 DONE 了才并入: 先删掉正式目录里 stage = N 的旧快照, 再把这次的覆盖进去。ONLY=1 只跑起始那一段。

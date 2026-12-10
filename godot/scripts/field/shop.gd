@@ -104,12 +104,12 @@ func _list() -> Array:
 	var cat := int(TABS[_tab])
 	if not selling:
 		return goods.filter(func(id): return int(Battle.obj(int(id)).get("sub", 0)) == cat)
+	# 卖出清单 (0x4625ad 数第 n 个): 按背包链表顺序 (表头在前), 数量是两份合计
 	var out: Array = []
-	for it in State.items:
+	for it in Bag.order():
 		var r := Battle.obj(int(it))
-		if int(State.items[it]) > 0 and int(r.get("sub", 0)) == cat:
+		if int(State.items.get(it, 0)) > 0 and int(r.get("sub", 0)) == cat:
 			out.append(int(it))
-	out.sort()
 	return out
 
 
@@ -129,21 +129,31 @@ func price(id: int) -> int:
 	return p >> 1 if selling else p
 
 
+## 鼠标位置 (800×600): 测试 / 录制注入的位置优先 (同 MainMenu.mouse; 后台窗口的真实鼠标停在屏幕外)
+func _mpos() -> Vector2:
+	var f: Node = get_parent()
+	if f and f.get("_dbg_mouse_on"):
+		return f._dbg_mouse_ui
+	return _c.get_local_mouse_position()
+
+
 func _process(delta: float) -> void:
 	if Game.cursor:
 		Game.cursor.set_state(9001, 9)   # 商店 (0x45e69f): 普通指针
 		Game.cursor.fps = GameCursor.FPS_FIELD
 	if _msg_t > 0:
 		_msg_t -= delta
-	var m := _c.get_local_mouse_position()
+	var m := _mpos()
+	# 键盘模式 [0xafdc4c] (Game.kb_mode): 关闭钮 (0x45d700) 照常; 页签 / 列 / 按钮的鼠标处理 (0x45d759 / 0x45de79 / 0x45e36d) 整段跳过 ——
+	# 这里没有「按下鼠标键就清」, 要动一下鼠标才恢复 (点击也不算)。弹框是选项输入 0x465656, 同样只在非键盘模式看鼠标
 	if _ask.is_empty():
 		_x_hover = Rect2(760, 6, 30, 24).has_point(m)
 		_btn_hover = false
-		for k in 2:
+		for k in (0 if Game.kb_mode else 2):
 			if Rect2(445 + 55 * k, 442, 45, 30).has_point(m):
 				_btn = k
 				_btn_hover = true
-	else:
+	elif not Game.kb_mode:
 		for k in (_ask.hits as Array).size():
 			if (_ask.hits[k] as Rect2).has_point(m) and int(_ask.sel) != k:
 				_ask.sel = k
@@ -296,6 +306,8 @@ func _unhandled_input(e: InputEvent) -> void:
 		return
 	if not (e is InputEventKey and e.pressed):
 		return
+	if e.keycode in [KEY_UP, KEY_DOWN]:
+		Game.kb_mode = true   # 0x45dc44 / 0x45dc7e / 0x45de32 / 0x45de62 / 0x45e322 / 0x45e360: ↑ ↓ (含手柄)
 	var cancel: bool = e.keycode in [KEY_ESCAPE, KEY_CTRL]
 	var ok: bool = e.keycode in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]
 	match _state:
@@ -353,11 +365,13 @@ func _mouse(e: InputEventMouseButton) -> void:
 		return
 	if e.button_index != MOUSE_BUTTON_LEFT:
 		return
-	var m := _c.get_local_mouse_position()
+	var m := _mpos()
 	if _x_hover:
 		left = true
 		_close()
 		return
+	if Game.kb_mode:
+		return   # 0x45d759: 键盘模式时页签 / 列 / 按钮的点击都不看
 	for k in TABS.size():   # 0x45d76d
 		if Rect2(150 + 30 * k, 4, 30, 32).has_point(m):
 			_state = BROWSE
@@ -447,10 +461,12 @@ func _press_button() -> void:
 ## 弹框输入 (0x465656): 方向键换项, 鼠标进按钮换项, 左键 / 确认键回答; 取消键当「取消」
 func _ask_input(e: InputEvent) -> void:
 	if e is InputEventMouseButton and e.pressed:
+		if Game.kb_mode:
+			return   # 0x465660: 键盘模式时整个鼠标分支 (左键回答、右键取消) 不跑
 		if e.button_index == MOUSE_BUTTON_RIGHT:
 			_answer(-1)
 		elif e.button_index == MOUSE_BUTTON_LEFT:
-			var m := _c.get_local_mouse_position()
+			var m := _mpos()
 			for k in (_ask.hits as Array).size():
 				if (_ask.hits[k] as Rect2).has_point(m):
 					_answer(k)
@@ -458,6 +474,8 @@ func _ask_input(e: InputEvent) -> void:
 		return
 	if not (e is InputEventKey and e.pressed and not e.echo):
 		return
+	if e.keycode in [KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE, KEY_ESCAPE, KEY_CTRL]:
+		Game.kb_mode = true   # 0x465725..0x465896: 方向、键盘确认、键盘取消
 	match e.keycode:
 		KEY_LEFT, KEY_UP:
 			_ask.sel = maxi(int(_ask.sel) - 1, 0)
@@ -515,7 +533,9 @@ func _do_sell() -> void:
 			bad = str(Battle.obj(id).get("name", ""))
 			continue
 		var n := mini(int(_cart[id]), int(State.items.get(id, 0)))
-		State.give_item(id, -n)
+		# 0x45da6f: 卖出时 [0x4e4150] = 0 → 扣完不把节点移到表头 (别处扣道具都会移), 0x45da8c 再置回 1
+		Bag.take(id, n, false, false)
+		State.inventory_changed.emit()
 		gain += price(id) * n
 	State.money += gain
 	if gain:

@@ -20,6 +20,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gameid  # noqa: E402
 from lzo1x import lzo1x  # noqa: E402
 from tex2png import decode_tex  # noqa: E402
 
@@ -39,7 +40,7 @@ def read_table(f):
     while q + 44 <= len(head) and (data_start is None or q < data_start):
         size, off, idx = struct.unpack_from('<3I', head, q + 20)
         if idx:
-            name = head[q:q + 20].split(b'\0')[0].decode('big5', 'replace')
+            name = gameid.text(head[q:q + 20].split(b'\0')[0])
             recs.append({'index': idx, 'name': name, 'size': size, 'offset': off})
             data_start = off if data_start is None else min(data_start, off)
         q += 44
@@ -73,6 +74,7 @@ def safe(s):
 
 
 def main(game, out, names=None):
+    gameid.detect(game)
     index = {}
     for fn in names or FILES:
         path = os.path.join(game, 'ACT', fn)

@@ -9,8 +9,13 @@ const TICK := 1.0 / 35.0
 const RUN_SPEED := 14.0          # 跑 (默认) 14 单位/帧, 动作 12; R 切换走 5 单位/帧, 动作 4 (0x47c0bc)
 const WALK_SPEED := 5.0
 const WORLD_SPEED := 8.0         # 世界地图 (地图标志 0x80) 8 单位/帧, 跑步动作
-const RUN_POSE := 12
-const WALK_POSE := 4
+## 跑 / 走的动作号按游戏 (GameProfiles: 苍之涛 12 / 4, 黑龙 16 / 8)
+static func run_pose() -> int:
+	return int(Game.profile.get("run_pose", 12))
+
+
+static func walk_pose() -> int:
+	return int(Game.profile.get("walk_pose", 4))
 const IDLE_POSE := 0
 const PROBE := 50.0              # 空格调查: 前方 50 单位的探测框, 或 3D 距离 ≤ 100 (0x47c770)
 const TALK_DIST := 100.0
@@ -34,12 +39,29 @@ var cutscene := false
 var busy := false                # 事件执行中 (原版事件期间暂停地图更新)
 var running := true              # 跑 / 走
 var steps := 0                   # 遇敌步数
+## 黑龙停下后的待机小动作 (0x4af443–0x4af4ff, GameProfiles idle): 计数 [0x52ab60], 初值 / 走动时 1000 (0x4aedbc),
+## 停着每帧减一, 减到 0 → 置 bit31 并从表 0x52ab70 (94, 98, 99, 128, 160) 随机挑一个 (rand(5), 0x44ded0) 播; 播完 (+0xc0 bit0,
+## 0x4371e9 读到 2O) → 200; 其余停着的帧主控动作写 0。载具状态 [0xa39d64] 下一律动作 0
+var _idle_cnt := 1000
+## 黑龙载具状态 [0xa39d64] (世界地图上旗标 6 / 7 → 主控 ACT 50 / 51, 见 _apply_vehicle); 苍之涛恒为 0
+var vehicle := 0
+## ---- 黑龙事件指令的地图状态 (只有黑龙的事件会写, 苍之涛保持默认值 = 行为不变) ----
+## 0x34 set_screen_color (0x410832): 场景 (WLD) 绘制色 [0xac5284] (0x4a92f7 → 0x426710); 角色不受影响 (0x4aa00f 角色色只取 alpha)
+var world_tint := Color.WHITE
+## 0x72 set_move_params (0x4136d7): [0x55ed00] = 1 时带 0x8000 的角色 (主控) 只能在 [x0, x1] × [z0, z1] 里移动 (0x4926eb)
+var move_box: Array = []
+## 0xa6 sync_player_angle (0x40f936): [0xcae150] = 1 且主控 +0x1ac = 当前朝向; 走动时朝向固定用 +0x1ac (0x4aef3b), 停下清 0 (0x4af410)
+var heading_lock := -1.0
+## 0x3b player_free (0x410c1c): [0xac5278] bit2; 置位时事件开始不锁主控 (0x40a35e), 事件进行中主控照常能走
+var player_free := false
 var cam: OrigCamera
 var dialog: Dialog
 
 var _w: SubViewport
 var _world: Node3D
 var _stage: Node3D
+const MAP_SKY := preload("res://scripts/field/map_sky.gd")
+var _sky: Node3D   # 地图天空 (MAP 头 +0x0e 天空 ACT, MAP_SKY; 两作都有, 苍之涛只有 14999)
 var _floor: StaticBody3D
 var _visual_floor: StaticBody3D   # 画面上的地面 (场景模型), 物理层 2: 只用来把人物模型画在看得见的地面上
 var _boxes: Array = []           # 阻挡盒 [AABB] (地图坐标)
@@ -71,6 +93,7 @@ func _dbg_mouse_move(to: Vector2, secs: float, click: bool) -> void:
 		var ev := InputEventMouseMotion.new()
 		ev.position = Game.ui_warp(_dbg_mouse_ui)
 		ev.global_position = ev.position
+		ev.set_meta("syn", true)
 		Input.parse_input_event(ev)
 		await get_tree().process_frame
 	if click:
@@ -124,6 +147,9 @@ func _ready() -> void:
 			start = int(a.substr(8))
 		elif a.begins_with("--map="):
 			forced_map = int(a.substr(6))
+	if Game.boot_event > 0 and start < 0:   # 标题画面要求进场后先跑的事件 (黑龙「動畫欣賞」= 事件 10, 0x49dee2)
+		start = Game.boot_event
+		Game.boot_event = 0
 	if State.map_id == 0 and forced_map == 0:
 		new_game()
 		if start < 0:
@@ -139,6 +165,8 @@ func _ready() -> void:
 		await change_map(forced_map, fp, 0)
 	elif State.map_id != 0:
 		await change_map(State.map_id, State.player_pos, State.player_facing)
+		if State.sw4_tint.size() == 3:   # 黑龙读档 0x4a68cf: 存档里的场景色 (+0xa24) 非 0 → [0xac5284] (放好角色之后)
+			set_world_tint(Color8(State.sw4_tint[0], State.sw4_tint[1], State.sw4_tint[2]))
 		if not State.cam.is_empty() and not _unset_cam(State.cam):
 			cam.from_save(State.cam)
 		else:
@@ -208,6 +236,9 @@ func _ready() -> void:
 				var mm := get_node_or_null("MainMenu")
 				if mm and pg != "status":
 					mm._open_page({"item": 0, "equip": 1, "qishu": 2, "jiguan": 3, "tianshu": 4, "jizai": 5, "system": 6}.get(pg, 0))
+					for a7 in _args():
+						if pg == "equip" and a7.begins_with("--menu-slot="):   # 调试: 装备页先选第几栏 (0 武器 1 防具 2 饰品 3 鞋 4/5 法宝)
+							mm._slot = int(a7.substr(12))
 					if pg == "equip" and _args().has("--menu-choose"):
 						mm._key_equip(KEY_ENTER))
 		elif a.begins_with("--guide="):   # 调试: 秒后打开攻略面板 (需启用带 guide 的 mod; 配 --shots= 截图)
@@ -295,6 +326,16 @@ func _ready() -> void:
 			var mv := a.substr(8).split(":")
 			get_tree().create_timer(float(mv[0])).timeout.connect(func(): _dbg_mouse_move(
 				Vector2(float(mv[1]), float(mv[2])), float(mv[3]) if mv.size() > 3 else 0.0, mv.size() > 4 and mv[4] == "click"))
+		elif a.begins_with("--act-row="):   # 调试: --act-row=ACT:动作,ACT:动作,... 进图 3 秒后在主角前方摆一排角色 (逐个核对模型)
+			var lst := a.substr(10).split(",")
+			get_tree().create_timer(3.0).timeout.connect(func():
+				for i in lst.size():
+					var kv := lst[i].split(":")
+					var t := _spawn(90000 + i, int(kv[0]))
+					t.set_game_pos(player.gpos + Vector3((i - (lst.size() - 1) * 0.5) * 120.0, 0, -250.0))
+					t.set_facing(0)
+					t.play(int(kv[1]) if kv.size() > 1 else 0, true)
+					print("ACTROW %d act=%d" % [i, int(kv[0])]))
 		elif a.begins_with("--teleport="):   # 调试: --teleport=秒:x,y,z 到时把主角移过去
 			var tp := a.substr(11).split(":")
 			var v := tp[1].split(",")
@@ -351,9 +392,9 @@ func _ready() -> void:
 			var lv := int(a.substr(12))
 			var t0 := State.tech
 			var tt0 := State.tech_total
-			for mi in [1, 2, 3]:   # 三人都升 (嬴诗 / 桓远之没入队时也先记上)
+			for mi in (State.SWD4_SLOTS if Game.profile.get("id", "") == "swd4" else [1, 2, 3]):   # 三人都升 (嬴诗 / 桓远之没入队时也先记上)
 				var m := State.member(mi)
-				State.add_exp(mi, State.exp_threshold(lv - 1) - int(m.exp))
+				State.add_exp(mi, State.exp_threshold(lv - 1, mi) - int(m.exp))
 			State.tech = t0   # 调试升级不加木甲技术点数 (机关页首次打开时按等级累计)
 			State.tech_total = tt0
 	for a in _args():
@@ -397,18 +438,32 @@ func _load_data() -> void:
 ## 新游戏 (0x4701e8): MAPS.DAT 段 1 (金钱 300、道具、装备、技能) + 全局角色 (车芸为主控), 置旗标 1 (车芸入队)
 func new_game() -> void:
 	State.reset()
+	if Game.profile.get("id", "") == "swd4":
+		# 黑龙: 链表 [0xa31d24] 在进标题时已按 fame.dat 读好 (启动 0x4a3576 / 回标题 0x46416a、0x415983 → 0x49e4e0(0x10000000) → 0x471450),
+		# 新游戏 0x49db60 不清它, 开局道具 (0x4077a8) 在此之上登记
+		Sw4Fame.load_file()
 	var ini: Dictionary = newgame.init
 	State.money = int(ini.money)
 	for it in ini["items"]:
 		State.give_item(int(it), 1)
+	# 黑龙: MAPS.DAT 第 1 段指令 3/4/5 (装备)、7/8/9 (技能) 写队员槽 0/1/2 的记录 0xc0db78 + 槽·0x5a4 (SWD4.exe 0x4076c0),
+	# 槽 0/1/2 = ObjData 1/2/4 (0x49e69a) —— 导出的键 1/2/3 是槽号 + 1, 换成角色号
+	var swd4: bool = Game.profile.get("id", "") == "swd4"
 	for k in ini.equip:
-		State.equip[int(k)] = ini.equip[k].map(func(x): return int(x))
+		State.equip[_init_member_key(int(k), swd4)] = ini.equip[k].map(func(x): return int(x))
 	for k in ini.skills:
-		State.skills[int(k)] = ini.skills[k].map(func(x): return int(x))
+		State.skills[_init_member_key(int(k), swd4)] = ini.skills[k].map(func(x): return int(x))
+	if swd4:
+		for m in State.SWD4_SLOTS:   # 开局三人 (0x49e680): 等级 / 数值 / 名字
+			State.member(m)
 	State.set_flag(1, true)
 	for m in newgame.get("party", []):   # 创意工坊改开局: 开局就在队的队员 (旗标 1/2/3)
 		State.set_flag(int(m), true)
 	State.party = [1]
+
+
+func _init_member_key(k: int, swd4: bool) -> int:
+	return int(State.SWD4_SLOTS[k - 1]) if swd4 and k >= 1 and k <= 3 else k
 
 
 ## 读档镜头兜底 (同人新增): 存档没有镜头 (早期测试档), 或镜头正好是新游戏默认值 (0x467221: 俯仰 10 / 偏航 0 / 距离 1250,
@@ -890,9 +945,12 @@ func _map_move(a: FieldActor, step: Vector3) -> bool:
 		return true
 	if np.x < 0 or np.z < 0:
 		return false
+	# 黑龙 0x4926eb: set_move_params 的矩形 (x ≤ x1, z ≤ z1, x ≥ x0, z ≥ z0, 边上算在内), 只管带 0x8000 的角色
+	if not move_box.is_empty() and a.flags & 0x8000 and not (np.x <= move_box[2] and np.z <= move_box[3] and np.x >= move_box[0] and np.z >= move_box[1]):
+		return false
 	var y: Variant = floor_at(np, a.gpos.y, step.y)
 	if y == null:
-		return false
+		return _vehicle_glide(a, step) if State.is_swd4() else false
 	np.y = y
 	if _blocked_by_box(np):
 		return false
@@ -900,6 +958,46 @@ func _map_move(a: FieldActor, step: Vector3) -> bool:
 	a.position = to_world(np)
 	a.position.y += visual_dy(np) * 0.01   # 画到看得见的地面上
 	return true
+
+
+## 黑龙 0x4922d0 尾部 (0x492b51–0x492eb6): 目标点竖直线段一个三角形都没命中时, 世界地图 (地图标志 0x80, [0xac4e12]) 上
+## ACT 51 (+0x294 == 0x33, 旗标 7 的载具, 见 _apply_vehicle) 才走: 沿这一步方向往前累加探测, 最多 50 次 (0x492b8d):
+##   探测点 XZ 任一 < 0 (0x5123b4 = 0) 或出碰撞格子 → 不动返回 0; 竖直线段 (y + dy + 100 [0x512440]) → (y − 500 [0x5158d8]) 与格子里的三角形求交 (0x41ec10),
+##   第一个命中: 旗标 8052 (0x1f74) 没置时脚下方盒碰阻挡盒 (0x420730) → 不动返回 0; 否则只前进一步 (+0x1bc / +0x1c4 各加一次 dx / dz),
+##   高度用命中的那个三角形所在平面 (0x4cdc80 → 0x4cd6d0, 参数 40) 取新位置处的值, 返回 1。
+## 效果: 飞行载具越过碰撞网格的空洞 (例 齐地 12006 港口一带, 地面三角形之间有缝, 以前走不出 273 格的小块)。
+## 0x4cd6d0 的第 3 参数 (40) 同普通移动那支一样没有另外实现 (普通移动也直接取命中高度)
+func _vehicle_glide(a: FieldActor, step: Vector3) -> bool:
+	if not (map_flags() & 0x80) or a.act != 51:
+		return false
+	var d := Vector3(step.x, 0, step.z)
+	if d.length() < 0.001:
+		return false
+	var space := _world.get_world_3d().direct_space_state
+	var p := a.gpos
+	for i in 50:
+		p += d
+		if p.x < 0 or p.z < 0:
+			return false
+		var q := PhysicsRayQueryParameters3D.create(to_world(Vector3(p.x, a.gpos.y + step.y + 100.0, p.z)),
+			to_world(Vector3(p.x, a.gpos.y - 500.0, p.z)), 1)
+		q.hit_back_faces = true
+		var hit := space.intersect_ray(q)
+		if hit.is_empty():
+			continue
+		var hp := to_game(hit.position)
+		if not State.test_flag(8052) and _blocked_by_box(hp):
+			return false
+		var np := a.gpos + d
+		var n: Vector3 = hit.normal
+		var ny := hp.y
+		if absf(n.y) > 0.001:   # 命中三角形所在平面在新位置处的高度 (世界坐标与游戏坐标只差平移和缩放, 法线方向不变)
+			ny = hp.y - (n.x * (np.x - hp.x) + n.z * (np.z - hp.z)) / n.y
+		np.y = ny
+		a.gpos = np
+		a.position = to_world(np)
+		return true
+	return false
 
 
 ## 主角移动 (0x47c291 / 0x47c2ca / 0x47c305): 先试整步; 只有被地图挡住 (−2) 时才依次试只走 x、只走 z (贴墙滑动);
@@ -950,7 +1048,9 @@ func change_map(mid: int, pos: Vector3, facing: float) -> void:
 	_spawn_player()
 	# 世界地图 (地图标志 0x80, 四张大地图) 上主角 (角色 1) 画小: 缩放 +0x1dc 改成 −0.4 → 显示为 0.6 倍 (0x4787e3)
 	var wa: FieldActor = actors.get(1)
-	if wa:
+	if Game.profile.has("vehicle_acts"):
+		_apply_vehicle(mid)
+	elif wa:
 		wa.scale = Vector3.ONE * (0.6 if int(map_info.get("flags", 0)) & 0x80 else 1.0)
 	player.path.clear()
 	player.set_game_pos(pos)
@@ -958,12 +1058,18 @@ func change_map(mid: int, pos: Vector3, facing: float) -> void:
 	if OS.get_cmdline_user_args().has("--trace-jump"):
 		print("CHANGEMAP %d player=%d id=%d actors1=%s pos=%s" % [mid, player.get_instance_id(), player.id, str(actors.get(1).get_instance_id()) if actors.has(1) else "-", str(player.gpos.round())])
 	State.map_id = mid
+	if Game.profile.get("id", "") == "swd4":
+		Sw4Fame.reg_map(mid)   # 0x4912f0 → 0x491389: 每次换图 (含读档 0x4a67c0) 登记类 3「去过的地图」
 	MainMenu.sync_quest_tip()   # 设定「任务更新提示」→ 旗标 38 (进地图时同步, 0x4688cf)
 	cam.origin = offset * 0.01
 	cam.follow = null
 	cam.set_mode(0, 1)
 	cam.set_target(player.gpos + Vector3(0, 100, 0))
 	cam.snap()
+	if Game.profile.has("eye_rise"):
+		cam.set_type(1)   # 黑龙 0x491c07: change_map 无条件回到类型 1 (同图换位置也是)
+		if map_flags() & 0x100:   # 0x491c65 (苍之涛 0x4683f4): 眼睛 = 固定机位 (x, 主角 y + 1400, z)
+			cam.set_eye(Vector3(fixed_eye.x, player.gpos.y + float(Game.profile.eye_rise), fixed_eye.z))
 	# 地图标志 0x08: 进图就下雪 (12626 昆仑界冬之岛、13004 太恒山), 只维持到换地图
 	set_weather(bool(int(map_info.get("flags", 0)) & 0x08), 800.0)
 	steps = 0
@@ -981,6 +1087,8 @@ func _save_actors() -> void:
 		r.facing = a.facing
 		r.hidden = a.hidden
 		r.event = a.event_id
+		if State.is_swd4():
+			r.flags = a.flags & 0xffff   # 黑龙换图 0x495360 → 0x495220: 场上角色 (编号 ≤ 0xff00) 标志低 16 位写回常驻表 +0x16 (在场时 0x25/0x26 等只改实例)
 
 
 func _load_map(mid: int, ld: Loading = null) -> void:
@@ -1006,6 +1114,9 @@ func _load_map(mid: int, ld: Loading = null) -> void:
 	if _stage:
 		_stage.queue_free()
 		_stage = null
+	if _sky:
+		_sky.queue_free()
+		_sky = null
 	map_id = mid
 	map_info = maps.get(str(mid), {})
 	minimap.load_map(mid)
@@ -1025,11 +1136,19 @@ func _load_map(mid: int, ld: Loading = null) -> void:
 			# 画面水平翻转后, Godot 的 CULL_BACK 正好对应原版的 CCW。序章 15 张图逐张比对过, 没有丢几何体;
 			# 调试: --no-cull 关掉 (verify_scene.md §1.2)
 			unshade(_stage, not OS.get_cmdline_user_args().has("--no-cull"), true)
+			if world_tint != Color.WHITE:
+				_apply_world_tint()
 			_build_visual_floor()
 			Enhance.light_world(_stage)   # 画面增强第二档: 场景接收人物影子
 			_motes = Enhance.setup_map(_world, _env, mid, map_info, _motes)   # 第三档: 按地图类型的光照方向 / 环境粒子 / 冷暖
 			_find_backdrop()
 			_setup_scene_anim(str(map_info.scene).get_file().get_basename())
+	if not OS.get_cmdline_user_args().has("--hide-sky"):   # 天空 ACT (MAP 头 +0x0e, scripts/field/map_sky.gd; 黑龙 0x4a8f60 / 苍之涛 0x477d28); 没有 sky 的图 create 返回 null; 调试: --hide-sky
+		_sky = MAP_SKY.create(map_info.get("sky"), _cam3d)
+		if _sky:
+			_world.add_child(_sky)
+			if world_tint != Color.WHITE:
+				_sky.set_tint(world_tint)
 	if ld:
 		ld.progress = 0.6
 		await get_tree().process_frame
@@ -1087,7 +1206,11 @@ func _load_map(mid: int, ld: Loading = null) -> void:
 		if (act >= 12000 and act < 15000) or aid >= 0xff00 or aid == 0:
 			continue  # 12000–14999 是整张场景 (WLD); 15000+ 是地图物件 (出入口箭头 16005、宝箱 16002、门…), 照常显示
 		var a := _spawn(aid, act)
-		a.flags = int(r.get("flags", 0))   # 先设标志: 摆放时带 0x40 的不贴地 (free_move)
+		a.flags = int(s2.get("flags", r.get("flags", 0)))   # 先设标志: 摆放时带 0x40 的不贴地 (free_move); "flags" 只有黑龙事件写 (常驻表 +0x16, 0x4955e0)
+		if State.is_swd4():
+			a.st1a8 = int(s2.get("st1a8", r.get("state", 0)))   # 常驻表 +4 → 角色 +0x1a8 (黑龙 0x406d02)
+		if s2.has("scale_k"):
+			a.scale = Vector3.ONE * (1.0 + float(s2.scale_k))   # 黑龙 0x406ed8 → 0x495bb0: 缩放表 (事件 0xa5) → +0x1dc
 		var p: Array = s2.get("pos", r.pos)
 		# 地图物件 (ACT 15000+: 建筑、出入口箭头、宝箱…) 照数据高度放, 不贴地: 碰撞地面比画面地形低, 贴地会把大地图上的城镇小屋压进地里
 		a.set_game_pos(Vector3(p[0], p[1], p[2]), act < 15000)
@@ -1139,9 +1262,13 @@ func _neighbor_maps(mid: int) -> Array:
 ## 地图 NPC AI (AI.GLL 里的「地图 NPC AI」脚本, battle.json ai[编号]; 指令见 tools/decompile_ai.py):
 ##   0x10 等待 n×10ms, 0x16 切换动作, 0x19 设朝向 (0x401646: 写 +0x1b0 当前角度), 0x1a 走路速度, 0x1d 走到 (x,y,z), 0x1e 等走完, 0x0b 若旗标跳转, 0x63 从头再来, 0xffff 返回
 ## 剧情 / 菜单进行中 (busy) 暂停; 角色被删 (换图) 就结束
+static var _ai_wait_latched := {}   # 黑龙 AI 0x10 已置 0x8000 位的指令 (AI 号:位置)
+static var _ai_wait_t0 := 0          # 黑龙 0x96a3d4: 最近一次「新开始的等待」的时刻 (所有 NPC 共用)
 var _npc_speed := 5.0   # 走路速度 [0x4d1140]: 所有 NPC 共用一个全局 (初值 5.0), 0x1a 改了不恢复, 换图也不重置
 
 func _npc_ai(a: FieldActor) -> void:
+	if not Game.has_feature("npc_ai"):   # 这部游戏的 AI.GLL 还没按它自己的原版逆向
+		return
 	Battle.load_db()
 	var code: Array = Battle.db.get("ai", {}).get(str(a.ai), [])
 	if code.size() <= 1:
@@ -1168,7 +1295,18 @@ func _npc_ai(a: FieldActor) -> void:
 		match op:
 			0x10:
 				guard = 0
-				await get_tree().create_timer(int(args[0]) * 0.01).timeout
+				if Game.profile.get("npc_ai_wait_latch", false):
+					# 黑龙 0x40157f: 等完不清操作数的 0x8000 位 (脚本池整局只载入一次, 所有用同一脚本的 NPC 共用)。
+					# 第一次执行才记下全局起点 0x96a3d4 并等待; 之后再执行这条时, 离那个起点已过 n×10ms 就直接通过
+					var key := "%d:%d" % [a.ai, pc - 1]
+					var ms := (int(args[0]) & 0x7fff) * 10
+					if not _ai_wait_latched.has(key):
+						_ai_wait_latched[key] = true
+						_ai_wait_t0 = Time.get_ticks_msec()
+					while is_instance_valid(a) and Time.get_ticks_msec() - _ai_wait_t0 < ms:
+						await get_tree().process_frame
+				else:
+					await get_tree().create_timer(int(args[0]) * 0.01).timeout
 			0x16:
 				if a.has_pose(int(args[0])):
 					a.play(int(args[0]), true)
@@ -1185,7 +1323,7 @@ func _npc_ai(a: FieldActor) -> void:
 			0x0b:
 				if State.test_flag(int(args[0])) and ins[3].size():
 					pc = at.get(int(ins[3][0]), pc)
-			0x0a:
+			0x0a, 0x01:   # 无条件跳: 苍之涛 0x000a, 黑龙 0x0001 (0x4013d0; 黑龙没有 0x0a, 苍之涛没有 0x01)
 				if ins[3].size():
 					pc = at.get(int(ins[3][0]), pc)
 			0x63:
@@ -1193,9 +1331,12 @@ func _npc_ai(a: FieldActor) -> void:
 				guard = 0
 				await get_tree().process_frame
 			0xffff:
-				guard = 0
-				await get_tree().create_timer(0.5).timeout
-				pc = 0
+				return   # 原版 (苍之涛 0x40110c / 黑龙 0x4011a0) 0xffff 不前进指针, NPC 停在这里; 只有 0x63 才从头
+		# 原版每条指令执行完就让出到下一帧, 只有这些在同一帧接着执行: 0x0 / 无条件跳 (0xa, 黑龙 0x1) / 0xb–0xe / 0x11 / 0x12 /
+		# 0x13 / 0x1a / 0x1b / 0x4000 (0x10 / 0x1e 自己就在等)
+		if not op in [0x0, 0x01, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x10, 0x11, 0x12, 0x13, 0x1a, 0x1b, 0x1e, 0x63, 0x4000]:
+			guard = 0
+			await get_tree().process_frame
 
 
 ## 后台预读相邻地图的场景和角色模型 (进图读完之后开始, 玩的时候慢慢读; 真的走过去时就直接用缓存)
@@ -1211,10 +1352,11 @@ func _preload_neighbors(mid: int) -> void:
 	await get_tree().create_timer(1.0).timeout
 	var t0 := Time.get_ticks_msec()
 	var n := 0
-	await Battle.load_db_async(get_tree())
+	if Game.has_feature("battle"):
+		await Battle.load_db_async(get_tree())
 	if my != _bg_preload_id or not is_inside_tree():
 		return
-	var bat := _battle_glbs(mid)   # 先读本图遇敌要用的: 比相邻地图来得早
+	var bat := _battle_glbs(mid) if Game.has_feature("battle") else []   # 先读本图遇敌要用的: 比相邻地图来得早
 	n += bat.size()
 	await Game.preload_glbs(bat, Callable(), true)
 	for nb in _neighbor_maps(mid):
@@ -1290,8 +1432,10 @@ func _map_actor_glbs(mid: int) -> Array:
 
 func _spawn(aid: int, act: int) -> FieldActor:
 	var a := FieldActor.new()
+	a.map_actor = true
 	_world.add_child(a)
 	a.setup(self, aid, act)
+	a.set_process(false)
 	actors[aid] = a
 	var h: Array = State.actors.get(aid, {}).get("held", [])
 	if h.size() == 3:
@@ -1311,6 +1455,10 @@ func _spawn_player() -> void:
 		# 隐藏标志跨换图保留: 原版读图 0x4041bd 只清角色槽 4 起, 主角 / 队伍槽 0–3 (含标志) 不动。
 		# 剧情「hide_actor(车芸) → 换图」后都要自己 show_actor (5 处); 结局 #1612 隐藏车芸后换到太一圣殿, 以前车芸又冒出来叠在嬴诗身上 (用户反馈)
 		player.set_hidden(bool(State.actor_rec(leader).get("hidden", false)))
+		# 黑龙: set_collision (0x2d, 0x40dc80) 总把 0x40 同步写进常驻表; 换图后主角的「关碰撞」要接着有效 (例 机关山升降梯 708
+		# 关碰撞后 change_map, 新图里关着碰撞下降)。只取 0x40 这一位 (常驻表其他位对主角的作用没核对)。苍之涛不变
+		if State.is_swd4() and int(State.actor_rec(leader).get("flags", 0)) & 0x40:
+			player.flags |= 0x40
 	player.is_player = true
 	player.flags |= 0x8000
 
@@ -1339,7 +1487,7 @@ func place_actor_map(id: int, mid: int, pos: Vector3) -> void:
 			# 例: 木工房出口事件 7206 把神秘兔子 2461 (记录在地图 13031, ACT 62, 隐藏) 搬到木工房再 show_actor
 			var br: Dictionary = base_recs.get(id, {})
 			a = _spawn(id, int(rec.get("act", br.get("act", id))))
-			a.flags = int(br.get("flags", 0x2000))
+			a.flags = int(rec.get("flags", br.get("flags", 0x2000)))   # 0x4071c0: 标志取常驻表 +0x16 (事件改过的在 rec.flags)
 			a.event_id = int(rec.get("event", br.get("event", 0)))
 			a.set_facing(float(rec.get("facing", br.get("facing", 0))))
 			a.set_hidden(bool(rec.get("hidden", int(br.get("flags", 0)) & 0x1)))
@@ -1362,6 +1510,16 @@ func set_actor_hidden(id: int, h: bool) -> void:
 
 ## set_weapon_model (0x8a): 角色, 物品 (道具 ACT), qq, 挂点 (0 = 卸下)。主角 0xff01 指车芸
 func set_weapon(id: int, item: int, qq: int, marker: int) -> void:
+	if State.is_swd4():
+		# 黑龙 0x8a (SWD4 0x415392): 写角色槽 +0x5d0 物品 / +0x5d2 qq / +0x184 开关; 物品、qq 都是 0、开关为 1、角色编号 (+0x17c) 为 1 时
+		# 取队员槽 0 (水镜) 的装备武器 [0xc0e082] (记录 0xc0db78 +0x50a), qq = 1 (0x415481–0x41550f)。
+		# 地图绘制 (0x496f3a) 只在开关 == 1 时画, 挂点固定 1 (0x430fc0 传 0); 苍之涛按开关值选挂点
+		if item == 0 and qq == 0 and marker == 1 and id == 1:
+			var eq: Array = State.equip.get(1, [])
+			item = int(eq[0]) if eq.size() else 0
+			qq = 1
+		if marker != 1:
+			marker = 0
 	var a := actor(id) if id != 0xff01 else player
 	if a:
 		a.set_held(item, qq, marker)
@@ -1401,9 +1559,12 @@ func fade(speed: int, col: Color, from: int, to: int) -> void:
 		_fade.color = Color(col.r, col.g, col.b, _fade_a / 255.0)
 
 
-func play_video(file: String) -> void:
+func play_video(file: String, battle_cg := false) -> void:
 	var p := Game.video_path(file)
 	if not FileAccess.file_exists(p) or autoplay or OS.get_cmdline_user_args().has("--no-video"):   # --no-video: 调试跳过影片
+		return
+	# 战斗招式 CG: 已看过的直接跳过 (只跳影片, 不跳人物出招动作); 首次仍完整播放, 回车 / Esc 也可手动跳过
+	if battle_cg and Game.cg_seen(file):
 		return
 	var st := VideoStreamTheora.new()
 	st.file = p
@@ -1429,6 +1590,8 @@ func play_video(file: String) -> void:
 			break
 	layer.queue_free()
 	_video = null
+	if battle_cg:
+		Game.mark_cg_seen(file)   # 看完或手动跳过都记下来, 下次自动跳过
 
 
 func fast_forward() -> bool:
@@ -1545,7 +1708,7 @@ func run_event(eid: int, owner := 0xff02) -> void:
 	minimap.apply_mode()   # 0x40b869
 	# 事件结束时原版清掉所有表情 (0x40b70d → 0x4165ec), 恢复原脸
 	for a in actors.values():
-		if a.expr_act:
+		if a.expr_act and not (a.st1a8 & 1):   # 黑龙 0x417381: +0x1a8 bit0 (事件 0x87) 的角色不清 (苍之涛恒为 0)
 			a.set_expression(0, 0)
 	for ch in 3:
 		cam.set_mode(ch, 1)
@@ -1569,7 +1732,7 @@ func add_ani(act: int, qq: int, gpos: Vector3, to: Variant = null, speed := 0.0,
 	if act == 9200:
 		var cg := TextureRect.new()
 		cg.texture = Game.load_texture("ui/all_sys/0044_单张图_轩外单张图/%03d.png" % qq)
-		cg.size = Vector2(800, 600)
+		cg.size = Game.ui_size()
 		cg.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 		cg.modulate.a = 0.0
 		_narr_layer().add_child(cg)
@@ -1591,7 +1754,7 @@ func _narr_layer() -> CanvasLayer:
 		add_child(_narr)
 		_narr_bg = ColorRect.new()
 		_narr_bg.color = Color.BLACK
-		_narr_bg.size = Vector2(800, 600)
+		_narr_bg.size = Game.ui_size()
 		_narr_bg.visible = false
 		_narr.add_child(_narr_bg)
 	return _narr
@@ -1666,9 +1829,135 @@ func _start_npc_event(a: FieldActor) -> void:
 		player.face_point(a.gpos)
 		player.play(IDLE_POSE)
 	# 调查型 (0x400/0x800) 直接开始; 对话型除非 0x1000 不转身, NPC 面向主角
+	if State.is_swd4() and not (a.flags & 0xc00) and not (a.flags & 0x40000):
+		a.saved_facing = a.facing   # 黑龙 0x4adae2: +0x1ac = 当前朝向, +0x66d = 1 (事件结束 0xffff 时据此转回, 见 swd4_script_end)
+		a.flag_66d = 1
+		a.set_meta("talk_saved", true)
 	if not (a.flags & 0xc00) and not (a.flags & 0x1000) and player:
 		a.set_facing(player.facing + 180.0)
 	run_event(a.event_id, a.id)
+
+
+# ---------------- 黑龙事件指令的地图支持 (EventVM._exec_swd4 调用; 苍之涛不调用) ----------------
+
+## 黑龙事件结束 0xffff (0x4171c4, 循环 0x41730e–0x417575), 对场上 id ≠ 0 且 < 0xff00 的角色:
+##   +0x1a8 bit0 清着时清表情块 +0x428 (run_event 结束时统一清, 跳过 bit0 的角色);
+##   带 0x2000 且 bit0 清着: 是本事件发起者 (VM +0x17c) → +0x66d == 1 平滑转回 +0x1ac (0xc0000 + 0x499a20), == 0 直接写回, 然后清 0;
+##   再不带 0x1000 → 动作 +0x296 = 0。
+## 偏离: 只对在 _start_npc_event 里存过朝向的发起者转回 (没交谈过的发起者原版 +0x1ac 是进图清零后的值, 复刻里 owner 还会是主控 / 自动测试, 未对照)
+func swd4_script_end(owner: int) -> void:
+	for a in actors.values():
+		if a.id == 0 or a.id >= 0xff00:
+			continue
+		if not (a.flags & 0x2000) or a.st1a8 & 1:
+			continue
+		if a.id == owner and a.has_meta("talk_saved"):
+			if a.flag_66d == 1:
+				a.turn_smooth(a.saved_facing, 0x2000 | 0x8000)
+			elif a.flag_66d == 0:
+				a.turn_t = -1.0
+				a.set_facing(a.saved_facing)
+			a.flag_66d = 0
+		if not (a.flags & 0x1000) and a.pose != 0 and not a.turning():
+			a.play(0)
+
+
+## 0x34 set_screen_color (0x410832): 场景绘制色 [0xac5284] = FF,R,G,B (同时写渐变当前色 0xac3de8..eb, 供 0x33 用); 换图不复位 (0x491b6e 只读),
+## 存档 +0xa24 (0x4a4c8f, State.sw4_tint), 读档 0x4a68cf 恢复。场景模型的材质 albedo 乘上它 (原版顶点色调制, 按字节相乘; 这里在线性空间相乘, 未逐像素对照)
+func set_world_tint(c: Color) -> void:
+	world_tint = c
+	if Game.profile.get("id", "") == "swd4":
+		State.sw4_tint = [c.r8, c.g8, c.b8]   # 存档 +0xa24 (0x4a4c8f)
+	_apply_world_tint()
+
+
+func _apply_world_tint() -> void:
+	if _sky:
+		_sky.set_tint(world_tint)
+	if _stage == null:
+		return
+	for n in _stage.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		for s in mi.mesh.get_surface_count():
+			var m := mi.get_surface_override_material(s)
+			if m is StandardMaterial3D:
+				(m as StandardMaterial3D).albedo_color = world_tint
+
+
+## 0xa5 set_actor_scale (0x40f7e7): 在场时 +0x1dc = d / 100, 并写缩放表 (0x495b10; 进图 0x406ed8 → 0x495bb0 读回); 不在场只报错
+func set_actor_scale(id: int, k: float) -> void:
+	var a := actor(id)
+	if a == null:
+		return
+	State.actor_rec(id).scale_k = k
+	var sc := 1.0 + k
+	if a == player and a.id == 1 and map_flags() & 0x80 and not vehicle:
+		sc = 0.6   # 同 _apply_vehicle: 世界地图上主控不在载具时按 0.6 倍画 (0x4a9dd6)
+	a.scale = Vector3.ONE * sc
+
+
+## 常驻表记录的标志字 +0x16 置 / 清位 (0x4955e0, 事件 0x2b / 0x8d); 找不到记录原版报错不改
+func rec_flag(id: int, mask: int, on: bool) -> void:
+	var r := State.actor_rec(id)
+	if not r.has("flags") and not base_recs.has(id):
+		return
+	var f := int(r.get("flags", base_recs.get(id, {}).get("flags", 0)))
+	r.flags = (f | mask) if on else (f & ~mask)
+
+
+## 常驻表记录 +4 (角色 +0x1a8) |= 1 (0x495920, 事件 0x87 / 0xaa 角色不在场时都走这条)
+func rec_state_set(id: int) -> void:
+	var r := State.actor_rec(id)
+	if not r.has("st1a8") and not base_recs.has(id):
+		return
+	r.st1a8 = int(r.get("st1a8", base_recs.get(id, {}).get("state", 0))) | 1
+
+
+## 0x9a play_effect_at_actor (0x40ec5b): 0x94d808 粒子系统 0x4c9ac0(编号, x, y, z) 在角色位置 + 偏移, 再 vtable+8 开始 (Effect.dat 同苍之涛布局, 0x4c27d0)
+func spawn_particles_at(pid: int, g: Vector3) -> void:
+	if not Fx.load_db():
+		return
+	var p: Dictionary = Fx._db.get("_particles", {}).get(str(pid), {})
+	if p.is_empty():
+		return
+	# 不用 Fx.spawn_particles: 它把发射器节点放在 place, 而粒子实例变换本身是世界坐标, 离原点远时会画到两倍远处 (战斗 / 天书原点附近看不出)。
+	# 这里发射器留在原点, 发射点用挂点节点 (同 ER 粒子的做法)
+	var em := FxEmitter.new()
+	_world.add_child(em)
+	var at := Node3D.new()
+	at.top_level = true
+	em.add_child(at)
+	at.global_position = to_world(g)
+	em.anchor = at
+	em.setup(p, Fx._db.get(str(p.get("visual", "")), {}), Fx._dir, _cam3d)
+
+
+## 0x8f (0x40e74a → 每帧 0x4aa720, 画在对白 0x48a070 之后): 第二层全屏黑色遮罩 (0,0,640,480, 色 = alpha<<24, 标志 0x4000002)。
+## alpha 从 a 每帧走 trunc(c) (0x417ce0 / 0x417c20 求距离和方向) 到 b; 距离 ≤ c 时到达: b == 0 则速度清 0 (之后不画), 置完成; 事件等完成
+var _ov8f: ColorRect
+
+
+func overlay_fade(from: int, to: int, spd: float) -> void:
+	if _ov8f == null:
+		_ov8f = ColorRect.new()
+		_ov8f.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_ov8f.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_fade.get_parent().add_child(_ov8f)
+	var cur := float(from)
+	_ov8f.visible = spd > 0.0
+	while true:
+		var d := float(to) - cur
+		if absf(d) <= spd or fast_forward():
+			cur = float(to)
+			_ov8f.color = Color(0, 0, 0, cur / 255.0)
+			if to == 0:
+				_ov8f.visible = false
+			return
+		cur += signf(d) * float(int(spd))
+		_ov8f.color = Color(0, 0, 0, cur / 255.0)
+		await get_tree().create_timer(TICK).timeout
+		if aborted or not is_inside_tree():
+			return
 
 
 # ---------------- 战斗 / 商店 / 存档 (子系统待接入) ----------------
@@ -1679,13 +1968,17 @@ func start_battle(bf: int, story := false) -> void:
 	if story and OS.get_cmdline_user_args().has("--skip-battles"):   # 调试: 剧情战直接算赢 (测剧情衔接用)
 		print("SKIP BATTLE %d" % bf)
 		return
+	for a in OS.get_cmdline_user_args():   # 调试: --skip-battle=战场,战场…: 只把列出的剧情战算赢 (自动通关绕过已记录的打不过的战斗)
+		if story and a.begins_with("--skip-battle=") and str(bf) in a.substr(14).split(","):
+			print("SKIP BATTLE %d" % bf)
+			return
 	_hud.visible = false
 	_in_battle = true
 	# 战斗画面盖住地图, 但地图的 SubViewport 仍算可见, 不关的话每帧多渲染一遍整张地图
 	_w.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	# 原版战斗画面单独绘制, 不受地图淡入淡出影响 (剧情常先淡出成黑再开战): 战斗期间隐藏地图的淡出遮罩, 战后恢复
 	_fade.visible = false
-	var b := Battle.new()
+	var b: Battle = BattleSwd4.new() if Game.profile.get("id", "") == "swd4" else Battle.new()
 	for sa in OS.get_cmdline_user_args():   # 调试: --skill-test=技能号:角色号,...
 		if sa.begins_with("--skill-test="):
 			for e in sa.substr(13).split(","):
@@ -1697,10 +1990,12 @@ func start_battle(bf: int, story := false) -> void:
 		b.viewer = sv
 		b.add_child.call_deferred(sv)
 	b.story = story   # 事件 start_battle 开的是剧情战 ([0x9253d4]=1, 0x409af5): 禁收化
-	b.setup(bf, self)
-	add_child(b)
+	# 开战前的值要在 add_child 之前记: add_child 同步跑战斗 _ready, 开场招式脚本会当场改 8051,
+	# 之后再读就是被战斗改过的值, 战后照它还原会把地图一直冻住 (PR #16 反馈: 战后爬绳梯中段定格)
 	var f8051 := State.test_flag(8051)   # 战斗招式脚本也改 8051 (战斗压暗); 战后还原, 免得残留把地图冻住 (update_freeze)
 	var in_event := State.test_flag(8080)   # 0x43fca6: 战斗中清掉, 不然剧情战里没有光标; 结束恢复 (0x440739)
+	b.setup(bf, self)
+	add_child(b)
 	State.set_flag(8080, false)
 	var r: String = await b.finished
 	State.set_flag(8051, f8051)
@@ -1716,16 +2011,17 @@ func start_battle(bf: int, story := false) -> void:
 	if autoplay and r == "lose" and not lose_ok and _ap_retry < 6:
 		_ap_retry += 1
 		var top := 0
-		for m in [1, 2, 3]:
+		var mems: Array = State.SWD4_SLOTS if State.is_swd4() else [1, 2, 3]   # 黑龙队员 = ObjData 1 / 2 / 4, 经验表按队员槽
+		for m in mems:
 			top = maxi(top, int(State.member(m).lv))
-		for m in [1, 2, 3]:
+		for m in mems:
 			var md := State.member(m)
 			var lv := maxi(int(md.lv) + 3, top - 5)
-			State.add_exp(m, State.exp_threshold(lv - 1) - int(md.exp))
+			State.add_exp(m, (State.exp_threshold(lv - 1, m) if State.is_swd4() else State.exp_threshold(lv - 1)) - int(md.exp))
 			md.hp = md.hp_max
 			md.mp = md.mp_max
 			md.sp = md.sp_max
-		print("AP BATTLE %d 输了, 三个队员升到 %s 重打" % [bf, str([1, 2, 3].map(func(x): return int(State.member(x).lv)))])
+		print("AP BATTLE %d 输了, 三个队员升到 %s 重打" % [bf, str(mems.map(func(x): return int(State.member(x).lv)))])
 		_hud.visible = true
 		await start_battle(bf, story)
 		return
@@ -1753,6 +2049,18 @@ func start_battle(bf: int, story := false) -> void:
 		show_top_tip(Battle.countdown_text[0] % n if n != 0 else Battle.countdown_text[1])
 
 
+## 黑龙地图模式帧 0x4ac960 尾部 0x4afaa9: 游戏时间成长计数 (法宝种类 3, Sw4Artifact.map_time_check; 音效在里面放了)。
+## 有提示就 0x48fa70(320, 40, 0, 150, 串, 2) —— 以 (320, 40) 为中心的提示框, 窗口标志 0x4008 (同主菜单 say; 时长单位按 say 的写法)
+func _sw4_time_tick() -> void:
+	var msgs: Array = Sw4Artifact.map_time_check()
+	if msgs.is_empty():
+		return
+	var t := str(msgs[msgs.size() - 1])   # 多条时共用同一个提示框, 后写的盖掉前面的 (同 0x48fa70 共用文字缓冲)
+	if autoplay or OS.get_cmdline_user_args().has("--trace-events"):
+		print("TIP " + t)
+	dialog.show_text(0xff01, [150, 320, 40, 320, 40, 0, 0, 1, 0x4008], t, Color(0, 0, 0, 0.6), "")
+
+
 ## 上方提示 (Dialog.draw_top_tip)
 func show_top_tip(t: String) -> void:
 	if autoplay or OS.get_cmdline_user_args().has("--trace-events"):
@@ -1761,7 +2069,7 @@ func show_top_tip(t: String) -> void:
 	layer.layer = 7
 	add_child(layer)
 	var c := Control.new()
-	c.size = Vector2(800, 600)
+	c.size = Game.ui_size()
 	c.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(c)
 	c.draw.connect(func(): Dialog.draw_top_tip(c, t))
@@ -1784,7 +2092,7 @@ func open_shop(goods: Array) -> void:
 		Game.cancel_lock = 0   # 0x45e637: 回答之后清 0
 		if ans not in [0, 1]:
 			return
-		var sh := Shop.new()
+		var sh = ShopSwd4.new() if State.is_swd4() else Shop.new()   # 黑龙商店画面 0x480510 / 0x480670 (流程同上, 0x4807d0)
 		sh.goods = goods.map(func(x): return int(x))
 		sh.selling = ans == 1
 		add_child(sh)
@@ -1866,7 +2174,8 @@ func abort_to_title() -> void:
 		return
 	aborted = true
 	busy = true
-	get_tree().change_scene_to_file.call_deferred("res://scenes/title.tscn")   # 本次事件执行过 script_begin / 对白 / 动作等演出指令 (事件 VM 设置)
+	# 回本作的标题 (GameProfiles title_scene; 苍之涛仍是 title.tscn)。以前写死苍之涛的 title.tscn: 黑龙结局 1902 的 return_to_title 进了苍之涛标题
+	get_tree().change_scene_to_file.call_deferred(str(Game.profile.get("title_scene", "res://scenes/title.tscn")))   # 本次事件执行过 script_begin / 对白 / 动作等演出指令 (事件 VM 设置)
 var events_run := {}   # 执行过的事件号 (自动通关测试判断进度)
 var _ap_retry := 0
 
@@ -1897,14 +2206,20 @@ func _setup_scene_anim(scene_name: String) -> void:
 	_uv_anims.clear()
 	_uv_scroll.clear()
 	_scene_t = 0.0
+	var path := Game.extracted_dir.path_join("scenes/%s.markers.json" % scene_name)
+	var info: Variant = JSON.parse_string(FileAccess.get_file_as_string(path)) if FileAccess.file_exists(path) else null
+	# 这张图只循环播场景动画的开头 n 拍 (scene_anim prefix_maps; 黑龙 12561 用 MAP00040 只有第 0 拍, 14995 用 MAP00006 前 2 拍)
+	_scene_prefix = int((info as Dictionary).get("prefix_maps", {}).get(str(map_id), 0)) if info is Dictionary else 0
+	var still: bool = _scene_prefix == 1
 	for ap in _stage.find_children("*", "AnimationPlayer", true, false):
 		var p := ap as AnimationPlayer
 		for an in p.get_animation_list():
 			p.get_animation(an).loop_mode = Animation.LOOP_LINEAR
 		if p.has_animation(scene_name):
 			p.play(scene_name)
-	var path := Game.extracted_dir.path_join("scenes/%s.markers.json" % scene_name)
-	var info: Variant = JSON.parse_string(FileAccess.get_file_as_string(path)) if FileAccess.file_exists(path) else null
+			if still:
+				p.seek(0.0, true)
+				p.pause()
 	if not info is Dictionary:
 		return
 	for e in info.get("uv_scroll", {}).get(str(map_id), []):
@@ -1943,8 +2258,16 @@ func _setup_scene_anim(scene_name: String) -> void:
 						print("WATER %s game=%s size=%s water=%s" % [node_name, to_game(ab.get_center()).round(), ab.size, (mats[0] as Material).has_meta("water_pass")])
 
 
+var _scene_prefix := 0   # > 1: 场景动画只循环开头这么多拍 (每拍 1/35 秒)
+
+
 func _scene_anim_tick(delta: float) -> void:
 	_scene_t += delta
+	if _scene_prefix > 1 and _stage:
+		for ap in _stage.find_children("*", "AnimationPlayer", true, false):
+			var p := ap as AnimationPlayer
+			if p.is_playing() and p.current_animation_position >= _scene_prefix / 35.0:
+				p.seek(fmod(p.current_animation_position, _scene_prefix / 35.0), true)
 	for e in _uv_anims:
 		var fr: Array = e.frames
 		var k := int(_scene_t * float(e.fps)) % fr.size()
@@ -2073,18 +2396,22 @@ func _process(delta: float) -> void:
 		_menu_scroll.visible = not busy and not cutscene and not (State.test_flag(8050) or State.test_flag(8080) or State.test_flag(8015))
 	# 0x478530: 有小地图的地图, 事件中 / 隐藏 / 旗标 45 不画
 	minimap.visible = int(map_info.get("flags", 0)) & Minimap.MAP_HAS_MINIMAP != 0 and not _in_battle \
-		and not (State.test_flag(Minimap.FLAG_EVENT) or State.test_flag(Minimap.FLAG_HIDDEN) or State.test_flag(Minimap.FLAG_BLOCK))
+		and not (State.test_flag(Minimap.FLAG_EVENT) or State.test_flag(Minimap.FLAG_HIDDEN) or (Minimap.mm("flag_block", true) and State.test_flag(Minimap.FLAG_BLOCK)))
+	var actor_ticks := 0
 	_acc += delta
 	while _acc >= TICK:
 		_acc -= TICK
+		actor_ticks += 1
 		if OS.get_cmdline_user_args().has("--trace-move") and Engine.get_process_frames() % 30 == 0:
 			print("TICK f=%d busy=%s player=%s key=%s pose=%d tick=%.0f len=%d loop=%s" % [Engine.get_process_frames(), busy, player != null, _dbg_key, player.pose if player else -1, player.pose_tick if player else 0, player.pose_len if player else 0, player.pose_loop if player else false])
 		_moved_tick = false
-		if not busy and player:
+		if (not busy or player_free) and player:
 			_player_tick()
 		_cursor_tick()
 		_scroll_tick()
 		_ani_tick()
+		if State.is_swd4() and not _in_battle and get_node_or_null("MainMenu") == null:
+			_sw4_time_tick()
 	_weather_tick(delta)
 	if OS.get_cmdline_user_args().has("--trace-fps"):
 		_worst_dt = maxf(_worst_dt, delta)
@@ -2093,6 +2420,8 @@ func _process(delta: float) -> void:
 					Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME), Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME),
 					Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME) / 1000, Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0])
 			_worst_dt = 0.0
+	for a: FieldActor in actors.values():
+		a.process_actor_frame(actor_ticks)
 	cam.tick(delta)
 	_update_fog()
 	_backdrop_follow()
@@ -2149,6 +2478,8 @@ func _player_tick() -> void:
 		var table := {Vector2i(0, 1): 0, Vector2i(0, -1): 180, Vector2i(-1, 0): 270, Vector2i(1, 0): 90,
 			Vector2i(-1, -1): 225, Vector2i(1, -1): 135, Vector2i(-1, 1): 315, Vector2i(1, 1): 45}
 		facing = cam_yaw + float(table[key])
+		if heading_lock >= 0.0:
+			facing = heading_lock   # 黑龙 0x4aef3b: [0xcae150] = 1 时朝向用 +0x1ac
 	elif (_dbg_mouse != Vector2.INF or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)) and dialog.windows.is_empty() and not minimap.blocks_walk():
 		# 按住左键: 朝鼠标相对画面中心 (400,300) 的方向走 (0x47b0fa)
 		var m := _mouse_ui() if _dbg_mouse == Vector2.INF else _dbg_mouse
@@ -2158,12 +2489,23 @@ func _player_tick() -> void:
 			facing = cam_yaw + rad_to_deg(atan2(v.x, v.y))
 			moving = true
 	if not moving:
-		if player.pose in [RUN_POSE, WALK_POSE]:
+		heading_lock = -1.0   # 0x4af410: 停下时 [0xcae150] = 0
+		if Game.profile.has("idle"):
+			_idle_tick()
+		elif player.pose in [run_pose(), walk_pose()]:
 			player.play(IDLE_POSE)
 		return
+	if Game.profile.has("idle"):
+		_idle_cnt = int(Game.profile.idle.first)   # 0x4aedbc: 走动时计数回 1000
 	var world_map := map_flags & 0x80 != 0
 	var spd := WORLD_SPEED if world_map else (RUN_SPEED if running else WALK_SPEED)
-	var pose := RUN_POSE if (running or world_map) else WALK_POSE
+	var pose := run_pose() if (running or world_map) else walk_pose()
+	if vehicle:
+		spd = 16.0   # 黑龙载具 0x4aef14: 设完动作后速度覆写成 16 (连旗标 8012 的 30 也盖掉)
+	if map_flags & 0x100 and Game.profile.has("eye_rise") and cam.cam_type == 4:
+		# 0x4af159: 有方向输入 (撞墙也算) 就把眼睛高度改成主角 y + 1400, x / z 不动 (类型 4 时才看得出来)
+		var ew := cam.to_game(cam.eye_w)
+		cam.set_eye(Vector3(ew.x, player.gpos.y + float(Game.profile.eye_rise), ew.z))
 	player.set_facing(facing)
 	var moved := try_move(player, FieldActor.dir_of(facing) * spd)
 	if player.pose != pose:
@@ -2174,9 +2516,125 @@ func _player_tick() -> void:
 		_moved_tick = true
 		steps += 1
 		cam.set_target(player.gpos + Vector3(0, 100, 0))
+		if busy:
+			return   # 黑龙 player_free: 事件进行中照常走, 但不在这里触发事件框 / 遇敌
 		if _check_boxes():
 			return
 		_check_encounter()
+
+
+func map_flags() -> int:
+	return int(map_info.get("flags", 0))
+
+
+## 黑龙地图标志 0x100 (只有 12105 多毛国) 的固定机位眼睛 [0xac5264..70] (苍之涛 [0xa85174]): 事件 0x48 写, change_map /
+## 每帧有方向输入时把 y 改成主角 y + 1400 ([0x512e38] = 1400.0) 再设给镜头 (0x411858 / 0x491c65 / 0x4af159)
+var fixed_eye := Vector3.ZERO
+
+
+## 黑龙载具 (change_map 0x491855–0x491cc8, 唯一写 [0xa39d64] 的地方; 地图内旗标 6 / 7 变了要等下次换图):
+##   1. 上一张图在载具中 → 主控 ACT 写回 1, 清 +0x1a4 的 0x80 (0x49170d)
+##   2. 世界地图 (0x80): 旗标 6 → 载具, ACT 50, 缩放 k = −0.05; 再判旗标 7 → 载具, ACT 51, k = −0.02 (两个都置位以 7 为准)
+##   3. 13042 / 12114 / 14980 (不管是不是世界地图): 旗标 6 → 载具, ACT 50, k = +0.3, +0x1a4 |= 0x80; 14980 再判旗标 7 → ACT 51, k = +0.5
+##   4. 旗标 42 = 主控 ACT ≠ 1 (0x491a8a); 5. 12116 咸阳城 k = −0.4 (0x491ab8; 碰撞半径 ×0.6 没做); 6. 动作 0 (0x491cc8)
+## k = 角色 +0x1dc (显示倍数 = 1 + k), 原版换图不复位, 记在主控的角色记录里随存档。世界地图上主控 (角色 1) 不在载具时
+## 绘制临时按 0.6 倍 (0x4a9dd6)。载具状态本身也记进角色记录 (原版 [0xa39d64] 是否随存档未确认; 读档也走 change_map 会重算)。
+## 原版直接写 ACT 并清角色 +0 (换贴图表的「有效」字), 载具 ACT 50 / 51 在换贴图表里本来就没有条目
+func _apply_vehicle(mid: int) -> void:
+	var rec := State.actor_rec(player.id)
+	var k := float(rec.get("scale_k", 0.0))
+	var acts: Array = Game.profile.vehicle_acts
+	var new_act := -1
+	if int(rec.get("vehicle", 0)):
+		new_act = 1
+		player.flags &= ~0x80
+	vehicle = 0
+	if map_flags() & 0x80:
+		if State.test_flag(6):
+			vehicle = 1
+			new_act = int(acts[0])
+			k = -0.05
+		if State.test_flag(7):
+			vehicle = 1
+			new_act = int(acts[1])
+			k = -0.02
+	if mid in [13042, 12114, 14980]:
+		if State.test_flag(6):
+			vehicle = 1
+			new_act = int(acts[0])
+			k = 0.3
+			player.flags |= 0x80
+		if mid == 14980 and State.test_flag(7):
+			vehicle = 1
+			new_act = int(acts[1])
+			k = 0.5
+			player.flags |= 0x80
+	if new_act >= 0 and new_act != player.act:
+		player.set_act(new_act)
+		rec.act = new_act
+	State.set_flag(42, player.act != 1)
+	if mid == 12116:
+		k = -0.4
+	rec.scale_k = k
+	rec.vehicle = vehicle
+	player.play(0)
+	var sc := 1.0 + k
+	if map_flags() & 0x80 and player.id == 1 and not vehicle:
+		sc = 0.6
+	player.scale = Vector3.ONE * sc
+
+
+## 黑龙事件 0xa2 save_view_state (0x40f32d, 苍之涛 0x409239): 地图号、镜头块、视距、主角位置和朝向存进快照 (随存档);
+## 地图标志 0x100 时快照里的镜头类型写成 4, 眼睛写成固定机位
+func save_view_state() -> void:
+	var c := cam.to_save()
+	if map_flags() & 0x100:
+		c.type = 4
+		c.eye = [fixed_eye.x, fixed_eye.y, fixed_eye.z]
+	State.view_snap = {"map": map_id, "cam": c, "pos": [player.gpos.x, player.gpos.y, player.gpos.z] if player else [0, 0, 0],
+		"facing": player.facing if player else 0.0}
+
+
+## 黑龙事件 0xa3 restore_view_state (0x40f436): 快照类型 4 → set_type(4) + 眼睛 (x, y + 1400, z), 跳过其余镜头恢复;
+## 否则恢复各通道模式、角度、距离、缩放 (注视点由换图设成主角 +100)。然后 change_map 到快照的地图 / 位置, 快照清零。
+## 原版快照为空时也照样换图 (到地图 0), 这里没有快照就不动
+func restore_view_state() -> void:
+	var sn: Dictionary = State.view_snap
+	if sn.is_empty():
+		push_warning("restore_view_state: 没有 save_view_state 的快照")
+		return
+	var c: Dictionary = sn.cam
+	if int(c.get("type", 1)) == 4:
+		cam.set_type(4)
+		cam.set_eye(Vector3(c.eye[0], float(c.eye[1]) + float(Game.profile.get("eye_rise", 1400.0)), c.eye[2]))
+	else:
+		cam.from_save(c)
+	var p: Array = sn.pos
+	await change_map(int(sn.map), Vector3(p[0], p[1], p[2]), float(sn.facing))
+	State.view_snap = {}
+
+
+## 黑龙停着的那一帧 (0x4af443): 见 _idle_cnt
+func _idle_tick() -> void:
+	var cfg: Dictionary = Game.profile.idle
+	if vehicle:   # 0x4af44a → 0x4af4ff
+		if player.pose != IDLE_POSE:
+			player.play(IDLE_POSE)
+		return
+	if _idle_cnt & 0x80000000:
+		# 小动作播放中: 播完 (2O, pose_tick 走过最后一帧的停留) 才回到 200 (0x4af47c); 这一帧动作不动
+		if player.pose_loop or player.pose_tick >= player.pose_len or not player.has_pose(player.pose):
+			_idle_cnt = int(cfg.next)
+		return
+	_idle_cnt -= 1
+	if (_idle_cnt & 0x0fffffff) <= 0:
+		_idle_cnt = 0x80000000
+		var q: int = int(cfg.poses[randi() % (cfg.poses as Array).size()])
+		if player.has_pose(q):   # 主控 ACT 没有这个动作时原版怎样未确认, 这里不播, 下一帧按播完处理
+			player.play(q)
+		return
+	if player.pose != IDLE_POSE:
+		player.play(IDLE_POSE)
 
 
 ## 事件框 (0x46d4f2): 旗标 17 置位时不检测; 主角盒子 (XB + 位置) 与框严格重叠、且未被 set_trigger 禁用 → 启动该事件
@@ -2202,14 +2660,16 @@ func _check_boxes() -> bool:
 
 ## 遇敌 (0x404f17): 概率组按步数分段 (累加), rand(100) < 百分比, 主角在遇敌区域内 → 随机战场 (重复即权重)
 func _check_encounter() -> void:
-	if not map_info.get("encounters", false) or State.test_flag(10) or OS.get_cmdline_user_args().has("--no-encounter"):
+	if not Game.has_feature("battle") or not map_info.get("encounters", false) or State.test_flag(10) or OS.get_cmdline_user_args().has("--no-encounter"):
 		return
 	if State.test_flag(18) and int(State.regs[1]) == 0:   # 0x47c5b1: 连续战斗打完了, 本图不再遇敌
 		return
 	var zones: Array = map_info.get("zones", [])
 	if zones.is_empty():
 		return
-	var group: int = int(zones[-1].group)
+	# 黑龙的遇敌区没有概率组字段: 0x4085a1 直接用地图索引 (第 5 段) 的「遇敌」字段当组号 (tools/mapsdat.py);
+	# maps.json 把这个字段导成了布尔 (true → 1, 黑龙第 6 段只有 1 组)
+	var group: int = int(zones[-1].group) if zones[-1].group != null else int(map_info.get("encounters", 0))
 	var groups: Array = newgame.encounter_groups
 	if group < 1 or group > groups.size():
 		return
@@ -2273,7 +2733,7 @@ func _unhandled_input(e: InputEvent) -> void:
 			minimap.cycle()
 		# 原版地图上 ESC 单独按没有作用 (只有 Shift+ESC 切换旗标 12 的开发键, 0x47a468); 以前 ESC 也开主菜单, 不是原版行为
 	elif e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
-		if dialog.advance():
+		if dialog.click():   # 有选项按钮时只认点在按钮里、且不在键盘模式 (0x465656)
 			get_viewport().set_input_as_handled()
 			return
 		if not busy and player and not State.test_flag(8015) and minimap.press((_dbg_mouse_ui if _dbg_mouse_on else _mouse_ui()) + _corner(), e.double_click):
@@ -2326,7 +2786,8 @@ func _scroll_tick() -> void:
 		_menu_scroll.texture = f.tex
 	_menu_scroll.position = Vector2(750 + _scroll_off + Game.ui_dx(), 10 - Game.ui_dy())
 	minimap.position = -_corner()
-	_hud.position = Vector2(8, 4) - _corner()
+	# 地名标签 (同人加的, 原版没有): 苍之涛小地图从 y=30 起, 标签放在它上面; 黑龙小地图从 y=10 起, 挪到小地图右边免得压住外框
+	_hud.position = (Vector2(8, 4) if Minimap._home().position.y >= 30 else Vector2(180, 4)) - _corner()
 
 
 ## 宽屏: 界面层居中偏移了 (dx, dy); 贴屏幕边角的东西 (小地图 / 地名 / 卷轴) 要反过来减掉。4:3 时是 0
@@ -2357,18 +2818,28 @@ func open_menu() -> void:
 		player.path.clear()
 		player.play(IDLE_POSE)
 	menu_thumb = snapshot()   # 打开菜单前截图: 从菜单存档时用这张 (0x47e515)
-	var m := MainMenu.new()
+	var m = MainMenuSwd4.new() if State.is_swd4() else MainMenu.new()   # 黑龙: 0x4b2210 / 0x4b25d0 / 0x4b3330
 	m.name = "MainMenu"
 	m.field = self
 	add_child(m)
 	await m.closed
 	busy = false
+	var wm: int = int(m.get("pending_worldmap")) if "pending_worldmap" in m else 0
+	if wm > 0:   # 黑龙 符纸鹤 / 乘龙念法: 关菜单 0x4b2210(0x40000000) 后 0x488e90(节点)
+		var wm_ev: int = await WorldMapSwd4.run(self, wm)
+		if wm_ev > 0 and event_code(wm_ev).size():
+			run_event(wm_ev, 0xff01)
+		return
 	if m.pending_event >= 0 and event_code(m.pending_event).size():   # 在菜单里用了会启动事件的道具 (玉蝉 / 土地神符)
 		run_event(m.pending_event, player.id if player else 0xff01)
 	elif m.pending_battle > 0:   # 诱敌女娃
 		steps = 0
 		_encounter(m.pending_battle)
 
+
+## 黑龙: 商店「要马上装备吗」选确定 → 直接打开主菜单装备页 (MainMenuSwd4 指令 2)
+func open_equip_menu() -> void:
+	_open_menu_at("equip")
 
 ## 诱敌女娃 (0x404f17 强制模式): 不看步数和机率; 地图要能遇敌、主角在某个遇敌区里, 从那区的战场里随机挑 (重复即权重); 否则 0
 func lure_battle() -> int:
@@ -2446,11 +2917,46 @@ func _investigate() -> void:
 
 ## 鼠标点击 NPC: 水平距离 ≤ 350 才对话 (0x47ac47)
 func _click_actor(screen: Vector2) -> void:
-	# 0x47ac47: 左键按下时用当前指到的 NPC (同光标的拾取 0x47a60b), 水平距离 > 350 不理
 	var ui := Game.ui_point(screen)
+	if State.is_swd4():
+		_click_actor_swd4(ui)
+		return
+	# 0x47ac47: 左键按下时用当前指到的 NPC (同光标的拾取 0x47a60b), 水平距离 > 350 不理
 	var a: FieldActor = pick_actor(ui)
 	if a and Vector2(a.gpos.x - player.gpos.x, a.gpos.z - player.gpos.z).length() <= CLICK_DIST:
 		_start_npc_event(a)
+
+
+## 黑龙左键点击 (0x4ad3da → 拾取循环 0x4ad468–0x4ad7f5, SWD4.exe): 点击时**重新拾取**一遍, 不用光标悬停的结果。
+## 和悬停 (0x4acc4f) 不同: 不看旗标 8010、**不跳过标志 0x200** —— 地上物品 (ACT 30 动作 13 / 14, 标志 0x6c4) 带 0x200,
+## 光标指上去不变手, 但点下去能拾取。条件: 编号非 0 且 < 0xff00、不隐藏 (0x1)、标志含 0x6c00、命中 0x41f180 (同悬停的包围盒投影);
+## 命中后跳过主角、事件为 0 的; 比当前最近的更近才算 (0x4ad6f1); 带 0x4000000 的只挡住后面的、自己不当目标 (0x4ad717);
+## 每换一次最近者重算水平距离 (0x4ad734–0x4ad7ee, 两个坐标先取整), > 350 ([0x51694c]) → 这次点击什么都不做 (0x4ad807)。
+## 目标标志 0x400 / 0x800 → 直接开始事件 (0x409d50); 否则带 0x40000 不理 (0x4ada73), 不带则对话
+func _click_actor_swd4(ui: Vector2) -> void:
+	var tgt: FieldActor = null
+	var best := INF
+	var far := false
+	for a in actors.values():
+		var fa := a as FieldActor
+		if fa.id == 0 or fa.id >= 0xff00 or fa.hidden or fa.flags & 0x1 or not (fa.flags & 0x6c00):
+			continue
+		var r := _pick_rect(fa)
+		if r.is_empty() or ui.x < r[0].x or ui.x > r[1].x or ui.y < r[0].y or ui.y > r[1].y:
+			continue
+		if fa == player or fa.event_id <= 0 or float(r[2]) >= best:
+			continue
+		best = r[2]
+		if not (fa.flags & 0x4000000):
+			tgt = fa
+		var dx := int(player.gpos.x) - int(fa.gpos.x)
+		var dz := int(player.gpos.z) - int(fa.gpos.z)
+		far = Vector2(dx, dz).length() > CLICK_DIST
+	if tgt == null or far:
+		return
+	if not (tgt.flags & 0xc00) and tgt.flags & 0x40000:
+		return
+	_start_npc_event(tgt)
 
 
 ## 鼠标指到的 NPC (0x47a60b 循环 + 0x41047c): 角色当前动作的包围盒 XB (乘缩放、按朝向旋转、放在角色位置) 的 8 个角投影到屏幕,
@@ -2465,34 +2971,42 @@ func pick_actor(m: Vector2) -> FieldActor:
 			continue
 		if not State.test_flag(8010) and (fa.hidden or fa.flags & 0x200):
 			continue
-		var pm: Dictionary = fa.meta.get("poses", {}).get(str(fa.pose), {})
-		var bb: Array = pm.get("bbox", [])
-		if bb.size() < 6:
+		var r := _pick_rect(fa)
+		if r.is_empty():
 			continue
-		var lo := Vector2(INF, INF)
-		var hi := Vector2(-INF, -INF)
-		var depth := INF
-		for k in 8:
-			var c := Vector3(bb[3] if k & 1 else bb[0], bb[4] if k & 2 else bb[1], bb[5] if k & 4 else bb[2]) * 0.01
-			var w: Vector3 = fa.global_transform * c
-			if _cam3d.is_position_behind(w):
-				depth = -1.0
-				break
-			var sp := screen_pos(w)
-			lo = lo.min(sp)
-			hi = hi.max(sp)
-			depth = minf(depth, _cam3d.global_position.distance_to(w))
-		if depth < 0.0:
-			continue
-		var ctr := (lo + hi) * 0.5
-		if ctr.x <= 0 or ctr.x >= 800 or ctr.y <= 0 or ctr.y >= 600:
-			continue
+		var lo: Vector2 = r[0]
+		var hi: Vector2 = r[1]
 		if m.x < lo.x or m.x > hi.x or m.y < lo.y or m.y > hi.y:
 			continue
-		if depth < best_d:
-			best_d = depth
+		if r[2] < best_d:
+			best_d = r[2]
 			best = fa
 	return best
+
+
+## 拾取用的屏幕矩形 (0x41047c / 黑龙 0x41f180): 当前动作包围盒 8 个角投影的外接矩形 [lo, hi, 最近深度];
+## 有角在镜头后面、或矩形中心不在画面里 → 空
+func _pick_rect(fa: FieldActor) -> Array:
+	var pm: Dictionary = fa.meta.get("poses", {}).get(str(fa.pose), {})
+	var bb: Array = pm.get("bbox", [])
+	if bb.size() < 6:
+		return []
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	var depth := INF
+	for k in 8:
+		var c := Vector3(bb[3] if k & 1 else bb[0], bb[4] if k & 2 else bb[1], bb[5] if k & 4 else bb[2]) * 0.01
+		var w: Vector3 = fa.global_transform * c
+		if _cam3d.is_position_behind(w):
+			return []
+		var sp := screen_pos(w)
+		lo = lo.min(sp)
+		hi = hi.max(sp)
+		depth = minf(depth, _cam3d.global_position.distance_to(w))
+	var ctr := (lo + hi) * 0.5
+	if ctr.x <= 0 or ctr.x >= 800 or ctr.y <= 0 or ctr.y >= 600:
+		return []
+	return [lo, hi, depth]
 
 
 ## 光标 (地图更新 0x47a3f6 里写 [0xa83db2]): 每个逻辑帧
@@ -2667,7 +3181,7 @@ func _debug_args() -> void:
 			get_tree().create_timer(t0).timeout.connect(func(): _dbg_key = dk)
 			get_tree().create_timer(t0 + dur).timeout.connect(func(): _dbg_key = Vector2i.ZERO)
 	if autoplay:
-		var ap := Autoplay.new()
+		var ap: Autoplay = AutoplaySwd4.new() if State.is_swd4() else Autoplay.new()
 		ap.name = "Autoplay"
 		ap.field = self
 		add_child(ap)
@@ -2688,10 +3202,44 @@ func _debug_args() -> void:
 		var t: Node = load("res://scripts/tests/mod_m1_test.gd").new()
 		t.field = self
 		add_child(t)
+	for a in _args():
+		if a.begins_with("--swd4-mod-test="):   # 黑龙创意工坊验收 (scripts/tests/swd4_mod_<名>_test.gd, Makefile test-swd4-mod-*)
+			var tsw: Node = load("res://scripts/tests/swd4_mod_%s_test.gd" % a.substr(16)).new()
+			tsw.field = self
+			add_child(tsw)
 	if _args().has("--hidden-spot-test"):   # 隐藏调查点测试 (令狐国古井, scripts/tests/hidden_spot_test.gd)
 		var ths: Node = load("res://scripts/tests/hidden_spot_test.gd").new()
 		ths.field = self
 		add_child(ths)
+	for a in _args():
+		if a.begins_with("--figtalk-choice-test="):   # 战斗剧情选项 (井陉树精 战场 49, scripts/tests/figtalk_choice_test.gd, make test-figtalk-choice)
+			var tfc: Node = load("res://scripts/tests/figtalk_choice_test.gd").new()
+			tfc.field = self
+			add_child(tfc)
+		if a.begins_with("--wave-test="):   # 战斗里换战场 0x9a / 战场 177 强制胜利 (scripts/tests/wave_test.gd, make test-wave)
+			var twv: Node = load("res://scripts/tests/wave_test.gd").new()
+			twv.field = self
+			add_child(twv)
+		if a.begins_with("--screen-kb-test="):   # 实际画面里的键盘模式 / 鼠标 / 结算 (scripts/tests/screen_kb_test.gd, make test-screen-kb)
+			var tsk: Node = load("res://scripts/tests/screen_kb_test.gd").new()
+			tsk.field = self
+			add_child(tsk)
+	if _args().has("--act-frozen-test"):   # 黑龙不带 0x20 的地图角色 ACT 冻结 (scripts/tests/act_frozen_test.gd)
+		var taf: Node = load("res://scripts/tests/act_frozen_test.gd").new()
+		taf.set("field", self)
+		add_child(taf)
+	if _args().has("--loading-test"):   # 换地图读取画面 (scripts/tests/loading_test.gd)
+		var tld: Node = load("res://scripts/tests/loading_test.gd").new()
+		tld.set("field", self)
+		add_child(tld)
+	if _args().has("--ground-item-test"):   # 黑龙地上物品拾取 (scripts/tests/ground_item_test.gd)
+		var tgi: Node = load("res://scripts/tests/ground_item_test.gd").new()
+		tgi.set("field", self)
+		add_child(tgi)
+	if _args().has("--equip-preview-test"):   # 装备页换装备预览 (scripts/tests/equip_preview_test.gd)
+		var tep: Node = load("res://scripts/tests/equip_preview_test.gd").new()
+		tep.set("field", self)
+		add_child(tep)
 	if _args().has("--item-use-test"):   # 地图菜单使用道具 (scripts/tests/item_use_test.gd)
 		var tiu: Node = load("res://scripts/tests/item_use_test.gd").new()
 		tiu.field = self

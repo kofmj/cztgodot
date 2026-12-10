@@ -1,0 +1,17 @@
+{
+  "npc_edits": [
+    {
+      "actor": 2160,
+      "remove": true
+    },
+    {
+      "actor": 2189,
+      "name": "改过名的朱佬",
+      "pos": [9812, 1076, 12400]
+    },
+    {
+      "actor": 2158,
+      "event": "@event:1"
+    }
+  ]
+}

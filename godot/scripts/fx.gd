@@ -120,6 +120,7 @@ static func clear_cache() -> void:
 	_tpl.clear()
 	_variant_cache.clear()
 	_tex_cache.clear()
+	FxModelBatch.clear()   # 批量绘制的烘焙结果 (引用了贴图)
 
 
 ## 程序直接创建的粒子系统 (0x48fc7b(编号, x, y, z) / 0x493634): 发射点固定在 place (Godot 世界坐标)
@@ -132,7 +133,26 @@ static func spawn_particles(parent: Node, pid: int, place: Vector3, camera: Came
 	em.global_position = place
 	em.setup(p, _db.get(str(p.get("visual", "")), {}), _dir, camera)
 	em.global_position = place
+	_debug_shot(em, pid)
 	return em
+
+
+## 调试: --fx-shot=<路径> 时, 程序粒子生成后 0.1 / 0.3 / 0.6 / 1.0 秒各存一张截图 (<路径去扩展名>_<pid>_<生成时刻/100ms>_<秒>.png)
+static func _debug_shot(em: Node, pid: int) -> void:
+	var path := ""
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--fx-shot="):
+			path = a.substr(10)
+	if path == "":
+		return
+	var tree := em.get_tree()
+	var t0 := Time.get_ticks_msec()
+	for t in [0.1, 0.3, 0.6, 1.0]:
+		while (Time.get_ticks_msec() - t0) / 1000.0 < t:
+			await tree.process_frame
+		await RenderingServer.frame_post_draw
+		print("FXSHOT %d %.1f place=%s" % [pid, t, (em as Node3D).global_position if is_instance_valid(em) else Vector3.ZERO])
+		tree.root.get_viewport().get_texture().get_image().save_png("%s_%d_%d_%.1f.png" % [path.get_basename(), pid, t0 / 100, t])
 
 
 static func has(k: String) -> bool:

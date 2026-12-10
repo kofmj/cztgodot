@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+import gameid
 from lzo1x import load
 
 
@@ -78,7 +79,7 @@ def parse(path):
     groups = []
     for _ in range(ng):
         _, s, e, fl, tex = struct.unpack_from('<4Ii', p, o)
-        name = p[o + 20:o + 52].split(b'\0')[0].decode('big5', 'replace')
+        name = gameid.text(p[o + 20:o + 52].split(b'\0')[0])
         groups.append(Group(s, e, fl, tex, name))
         o += 52
     nt2 = u32(o); o += 4 + 4 * nt2

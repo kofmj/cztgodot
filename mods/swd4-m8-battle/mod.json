@@ -1,0 +1,8 @@
+{
+  "id": "kp.swd4-m8-battle",
+  "name": "山贼黏怪（黑龙测试）",
+  "version": "0.1.0",
+  "author": "kp",
+  "target": "swd4",
+  "description": "黑龙 M8 测试：自定义怪物、自定义战斗、战后经验金钱资源掉落。"
+}

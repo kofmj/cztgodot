@@ -70,7 +70,7 @@ const BUFF_ICON := {"atk": 0, "matk": 2, "def": 4, "mdef": 6, "spd": 8}
 
 var bt: Node                     # Battle
 var auto := false                # 自动攻击
-var want_escape := false         # 按了逃跑按钮 (下一个我方回合执行)
+var want_escape := false         # 按了逃跑 (指令环 / 清单立刻收掉, 由 battle 当场执行)
 var target: BattleUnit           # 左上角显示的目标
 var cursor_unit: BattleUnit      # 选目标时的游标
 var _c: Control
@@ -123,7 +123,8 @@ func _ready() -> void:
 	# 小游戏 / 护驾清单背景带 0x45b5f4 (黑色渐层 ACT 9317, 混合模式 4 = SRC×INVDESTALPHA + DST×INVSRCCOLOR; 后台缓冲没有 alpha →
 	# 目标 alpha 读作 1, 源项为 0 → 结果 = 背景 × (1 − 贴图色): 中间灰色部分把背景压暗约一半, 边缘黑色不变。以前当成滤色提亮, 是推测)
 	_band = TextureRect.new()
-	_band.texture = tex(DARK)
+	if not State.is_swd4():   # 黑龙 all_sys 没有 ACT 9317 (这条带只给苍之涛的龙颿 / 九天算尺 / 护驾清单用)
+		_band.texture = tex(DARK)
 	_band.position = Vector2(0, 75)
 	_band.size = Vector2(896, 486)
 	_band.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -625,6 +626,7 @@ func ring(labels: Array, enabled: Array, sub := false, center := "") -> int:
 		sel += 1
 	sel = sel % 4
 	_ring = {"labels": labels, "enabled": enabled, "sub": sub, "center": center, "sel": sel, "t": 0.0}
+	_ring_keys.clear()
 	if bt.auto_pick():
 		await get_tree().create_timer(0.35).timeout
 		_ring = {}
@@ -634,17 +636,29 @@ func ring(labels: Array, enabled: Array, sub := false, center := "") -> int:
 		if bt.auto_pick():   # 等指令时按了自动 (用户反馈: 原版点一下当前这回合就自动普攻; 0x4505c8 开自动时若正在等指令, 立刻收掉指令环): 退回, 由自动重新选
 			_ring = {}
 			return -1
+		if want_escape:   # 按了逃跑 (Q / R 0x44d0c3, 点图标 0x4512f2): 原版当场执行 0x44ee8f (收指令环 [0x92522c] = 0), 不等下一回合
+			_ring = {}
+			return -1
 		_ring.t += get_process_delta_time()
-		var r := _ring_hit()
+		var mok := _mouse_ok()
+		var r := _ring_hit() if mok else -1
 		var click := _clicked()
 		var rclick := _rclicked()
 		if r >= 0 and r != _ring.sel and _usable(r):
 			_ring.sel = r
 			Game.play_sound(Game.SFX_UI_SELECT)
-		# 方向键直接选对应方向的按钮 (上 / 下 / 左 / 右); Tab 依次轮换
-		var dirs := ["ui_up", "ui_down", "ui_left", "ui_right"]
-		for d in 4:
-			if Input.is_action_just_pressed(dirs[d]) and _usable(d) and _ring.sel != d:
+		# 方向键 (0x44ce3b 状态 1 主环 / 0x44cf65 状态 2 子环, 键 0x44efdc = 刚按下或连发): 按的方向就是当前选中的那一格 →
+		# 播 0x201、置键盘模式、确认 (0x44cfa0 → 0x44dd67, 同确认键); 否则选中那个方向的按钮 (0x44d7b8 / 0x44d8f8 / 0x44da67 / 0x44dbdc)。
+		# 所以按住方向键: 第一下选中, 连发到了就确认。以前只会选中, 要再按确认键
+		var dk: Array = _ring_keys.duplicate()
+		_ring_keys.clear()
+		for d in dk:
+			if _ring.sel == d and _usable(d):
+				_ring = {}
+				Game.play_sound(Game.SFX_UI_SELECT)
+				Game.play_sound(Game.SFX_UI_OK)
+				return d
+			if _usable(d) and _ring.sel != d:
 				_ring.sel = d
 				Game.play_sound(Game.SFX_UI_SELECT)
 		if Input.is_action_just_pressed("ui_focus_next"):
@@ -680,8 +694,13 @@ func _ring_pos(k: int) -> Vector2:
 	return RING_CENTER.lerp(to, clampf(float(_ring.t) / 0.15, 0.0, 1.0))
 
 
+## 鼠标位置 (界面坐标): 测试可以设 Battle.dbg_mouse 代替真实鼠标 (后台窗口的鼠标停在屏幕外)
+func _mpos() -> Vector2:
+	return bt.dbg_mouse if bt and bt.dbg_mouse != null else _c.get_local_mouse_position()
+
+
 func _ring_hit() -> int:
-	var m := _c.get_local_mouse_position() - Vector2(_R(), 0.0)
+	var m := _mpos() - Vector2(_R(), 0.0)
 	for k in 4:
 		if Rect2(_ring_pos(k), Vector2(66, 66)).has_point(m):
 			return k
@@ -692,6 +711,15 @@ var _lclick := false   # 上次取走之后有没有按过左键 / 右键 (_inpu
 var _rclick := false
 var _pick_wheel := 0             # 选目标时的滚轮 (0x40ec05)
 var _pick_mouse := Vector2.ZERO  # 上一帧鼠标: 没动就不按悬停改目标, 否则键盘选的目标会被鼠标顶回去
+
+
+## 战斗鼠标处理 0x44d1d1 (黑龙 0x472580) 开头: 键盘模式 [0xafdc4c] (Game.kb_mode) 时整段跳过 (指令环 / 清单 / 护驾清单 / 选目标的
+## 悬停、左键、滚轮); 按着左键或右键 (0x44d227) 才清掉它, 同一帧照常处理 —— 所以点击照样生效, 只是鼠标不动时悬停不抢键盘选的项。
+## 右键取消在键盘处理 0x44cc2b 里, 不受影响
+func _mouse_ok() -> bool:
+	if Game.kb_mode and (_lclick or _rclick or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)):
+		Game.kb_mode = false
+	return not Game.kb_mode
 
 
 ## 按事件记点击, 不轮询按键状态: 快速点一下时按下和松开会落在同一帧, 轮询看不到
@@ -768,7 +796,8 @@ func guard_list(rows: Array) -> Variant:
 			_gl = {}
 			_band.visible = false
 			return null
-		var m := _c.get_local_mouse_position()
+		var mok := _mouse_ok()
+		var m := _mpos() if mok else Vector2(-1e6, -1e6)
 		for k in 2:
 			if Rect2(440, 150 + 40 * k, 72, 39).has_point(m) and int(_gl.sel) != k:
 				_gl.sel = k
@@ -866,8 +895,11 @@ func list(title: String, pages: Array, tabs: int, page := 0, juji := false) -> V
 		if bt.auto_pick():   # 中途按了自动: 退回指令环, 由自动战斗重新选
 			_list = {}
 			return null
+		if want_escape:   # 点了逃跑图标: 原版当场执行 (0x4512f2 → 0x44ee8f), 收掉清单
+			_list = {}
+			return null
 		var es: Array = _list.pages[_list.page]
-		var m := _c.get_local_mouse_position() - LIST_POS
+		var m := _mpos() - LIST_POS if _mouse_ok() else Vector2(-1e6, -1e6)
 		var hover := -1
 		if m.x >= 0 and m.x < 275 and m.y >= 37:
 			hover = _list.top + int((m.y - 37) / 25)
@@ -978,11 +1010,12 @@ func pick(pool: Array) -> Variant:
 			target = null
 			return null
 		# 状态 3 的鼠标 (0x44d708): 左键点哪里都确认当前目标 (0x44dd67); 否则滚轮换目标, 滚轮没动才看鼠标指到谁 (0x44f6c8: 清单里第一个命中的)
+		var mok := _mouse_ok()
 		var m := _c.get_local_mouse_position()
-		var click := _clicked()
-		var wheel := _pick_wheel
+		var click := _clicked() if mok else false
+		var wheel := _pick_wheel if mok else 0
 		_pick_wheel = 0
-		if not click and wheel == 0 and m != _pick_mouse:
+		if mok and not click and wheel == 0 and m != _pick_mouse:
 			for i in pool.size():
 				if _unit_hit(pool[i], m):
 					k = i
@@ -1025,8 +1058,15 @@ func _unit_hit(u: BattleUnit, m: Vector2) -> bool:
 	return ctr.x > 0 and ctr.x < 800 and ctr.y > 0 and ctr.y < 600 and m.x >= lo.x and m.x <= hi.x and m.y >= lo.y and m.y <= hi.y
 
 
+var _ring_keys: Array = []   # 指令环显示时按下 / 连发 (系统按键重复, 手柄由 Pad 按 0x44efdc 的节奏补) 的方向: 0 上 1 下 2 左 3 右
+
+
 ## 右下按钮: 自动攻击 / 逃跑 (0x451210)
 func _input(e: InputEvent) -> void:
+	if not _ring.is_empty() and e.is_pressed() and not (e is InputEventMouse):
+		for d in 4:
+			if e.is_action(["ui_up", "ui_down", "ui_left", "ui_right"][d]):
+				_ring_keys.append(d)
 	if e is InputEventMouseButton and e.pressed:
 		_lclick = _lclick or e.button_index == MOUSE_BUTTON_LEFT
 		_rclick = _rclick or e.button_index == MOUSE_BUTTON_RIGHT
@@ -1042,11 +1082,18 @@ func _input(e: InputEvent) -> void:
 		elif Rect2(746, 570, 20, 20).has_point(m) and not bt.no_escape and escape_shown():
 			want_escape = true
 			get_viewport().set_input_as_handled()
-	elif e is InputEventKey and e.pressed and not e.echo:
+	# 0x44cc2b: 等指令时 (指令环 / 清单 / 选目标) 方向键 (含小键盘 / 手柄十字) 和确认键置键盘模式 [0xafdc4c]
+	# (0x44cd7d / 0x44d034 / 0x44d06f / 0x44d0aa / 0x44cfaf / 0x44d14c); 取消键不置
+	if e.is_pressed() and not e.is_echo() and not (e is InputEventMouse) and (awaiting_input() or not _gl.is_empty()):
+		for act in ["ui_up", "ui_down", "ui_left", "ui_right", "ui_accept"]:
+			if e.is_action(act):
+				Game.kb_mode = true
+	if e is InputEventKey and e.pressed and not e.echo:
 		if e.keycode in [KEY_A, Pad.Y]:
 			auto = not auto
-		elif e.keycode in [KEY_Q, Pad.X] and not bt.no_escape and not _ring.is_empty():   # 逃跑键只在指令环状态 1 / 2 (0x44d0c3)
+		elif e.keycode in [KEY_Q, KEY_R, Pad.X] and not bt.no_escape and not _ring.is_empty():   # 逃跑键 0x71 Q / 0x72 R, 只在指令环状态 1 / 2 (0x44d0c3)
 			want_escape = true
+			Game.kb_mode = true   # 0x44ee8f → 0x44ef22
 
 
 # ---------------- 飘字 ----------------

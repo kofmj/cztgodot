@@ -7,7 +7,7 @@
       --no-glb: 不写整份 GLB (发行版只用 tex/ 贴图, 由 hd_textures.py 从缓存生成)
 处理范围 (与 Godot 运行时读取的一致):
   图片: ui/**/*.png, effects/sprites/**/*.png  → <输出>/<同路径>
-  GLB 内嵌贴图: scenes/*.glb, game/actors/*.glb, effects/models/*.glb, preview/*.glb → <输出>/<同路径>
+  GLB 内嵌贴图: scenes/*.glb, game/actors/*.glb, game/held/*.glb, effects/models/*.glb, preview/*.glb → <输出>/<同路径>
     (只替换图片, 网格/动画/材质不变; 其他文件不复制, 运行时找不到高清版就用原版)
 模型选择: realesr-animevideov3 ×2 —— 对比过 realesrgan-x4plus-anime ×4, 后者把纸张/水墨纹理抹平, 前者保留纹理、边缘变清晰;
   游戏窗口 1200×900 是原版 800×600 的 1.5 倍, ×2 已足够, 体积也只有 ×4 的四分之一。
@@ -29,7 +29,7 @@ import numpy as np
 from PIL import Image
 
 IMAGE_GLOBS = ['ui/**/*.png', 'effects/sprites/**/*.png']
-GLB_GLOBS = ['scenes/*.glb', 'game/actors/*.glb', 'effects/models/*.glb', 'preview/*.glb']
+GLB_GLOBS = ['scenes/*.glb', 'game/actors/*.glb', 'game/held/*.glb', 'effects/models/*.glb', 'preview/*.glb']   # held = 手持物 (export_held.py)
 BAD_DIFF = 25    # bad_result 的阈值 (见函数说明)
 BATCH = 16       # 发行版每批张数: 每批重开一次 realesrgan
 MIN_SIDE = 16   # 太小的图 (超分模型处理不了) 用 Lanczos 放大

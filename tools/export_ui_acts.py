@@ -16,6 +16,11 @@ ACT 播放器 0x41d1e3 的帧时序 (逆向确认):
   第 6 项 (可选) 是这一帧的变换 {cs: [x, y] 缩放, oc: [a, r, g, b] 颜色, pd: [x, y] 偏移, xf: 混合}; AP 时颜色 / 缩放复位 (0x41d87e),
   PD / XF 一直沿用到下次写入
   逻辑帧: 地图 / 菜单 35 帧/秒, 战斗 27 帧/秒 (同一个播放器每帧调用一次)
+PT (动作类型, 写进播放结构 +0xfc; 黑龙 0x43767d / 苍之涛同): 0 = 3D 模型 (FR = 模型号, AP = 模型第几帧; 特效绘制苍之涛 0x48e956
+  → 0x42ee3a 取模型), 1 = 图片画在 3D 空间 (0x48ea2c), 2 = 屏幕 2D 图片 (0x48eff8 → 0x46ad17)。界面上按 PT 分别处理
+  (对白 0x4659a9 / 黑龙 0x48d8b1 只认 1, 小地图 0x4794a1 / 黑龙 0x4aae0e 只认 2)。
+  黑龙 (只黑龙, 苍之涛输出保持原样): PT 0 的帧导成模型引用 —— 帧第 1 项为 null, 第 6 项带 {"model": "models/SYS/SYS00019.glb", "mf": AP}
+  (例 标题竹简 ACT 9014 动作 9 / 10 = SYS00019 / SYS00020)。苍之涛以前把 PT 0 的 FR 当图片号, 那些帧是错的, 为了逐字节不变没改
 """
 import json
 import os
@@ -23,7 +28,8 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from act import ACT_FILES, read_index  # noqa: E402
+import gameid  # noqa: E402
+from act import ACT_FILES, model_file, read_index  # noqa: E402
 
 TSW = ['all_char', 'all_item', 'all_magic', 'all_sys', 'all_map1', 'all_map2']
 SIZE = {b'PT': 1, b'AT': 2, b'XB': 32, b'FR': 2, b'AP': 2, b'DE': 0, b'DS': 2, b'IS': 12, b'PS': 2, b'XF': 4,
@@ -48,15 +54,26 @@ def rect(a, k):
     return [(k % cols) * a[4], (k // cols) * a[5], a[4], a[5]]
 
 
-def anim(blob, dirs):
-    """一个动作 → (帧表, 是否循环); 帧 = [图片, 停留逻辑帧数, 锚点 x, 锚点 y]"""
+def anim(blob, dirs, models=False):
+    """一个动作 → (帧表, 是否循环); 帧 = [图片, 停留逻辑帧数, 锚点 x, 锚点 y]
+    models: PT 0 (3D 模型) 的帧导成模型引用 (黑龙用, 见文件头)"""
     frames, fr, hold, pc, loop = [], None, 0, (0.0, 0.0), False
+    pt = None
     cur = None
     atlas, cell = None, 0
     xf_state = {}   # PD / XF: 沿用
     for t, v in tokens(blob):
+        if t == b'PT':
+            pt = v[0]
+        if t == b'XB' and models:   # 黑龙: 帧包围盒 min xyzw / max xyzw (天书设施摆放 / 拾取用, SWD4 0x4376ff 整块拷到 ACT 结构 +0)
+            xf_state['xb'] = [round(x, 2) for x in struct.unpack('<8f', v)]
+            if cur:
+                cur[5]['xb'] = xf_state['xb']
         if t == b'FR':
             fr = struct.unpack('<H', v)[0]
+        elif t == b'AP' and fr is not None and models and pt == 0:
+            m = model_file(fr)
+            cur = [None, 0, pc[0], pc[1], None, dict(xf_state, model='models/%s/%s.glb' % (m[:3], m), mf=struct.unpack('<H', v)[0])]
         elif t == b'AP' and fr is not None:
             dr = dirs.get(TSW[fr // 3000], {}).get(fr % 3000)
             cur = [os.path.join('ui', dr, '%03d.png' % struct.unpack('<H', v)[0]) if dr else None, 0, pc[0], pc[1], None, dict(xf_state)]
@@ -90,12 +107,12 @@ def anim(blob, dirs):
             n = struct.unpack('<H', v)[0]
             hold = 0 if n == 0xffff else n
         elif t == b'DE':
-            if cur and cur[0]:
+            if cur and (cur[0] or 'model' in cur[5]):
                 cur[1] = hold + 1
                 frames.append(cur)
             cur = None
         elif t in (b'VO', b'2O'):
-            if cur and cur[0]:   # 最后一帧没有 DE 时, 2O / VO 之前的那一帧同样停 (停留值 + 1)
+            if cur and (cur[0] or 'model' in cur[5]):   # 最后一帧没有 DE 时, 2O / VO 之前的那一帧同样停 (停留值 + 1)
                 cur[1] = hold + 1
                 frames.append(cur)
             loop = t == b'VO'
@@ -106,6 +123,7 @@ def main(game, ext):
     ui = json.load(open(os.path.join(ext, 'ui', 'index.json')))
     dirs = {k: {int(e['index']): e['dir'] for e in (v if isinstance(v, list) else v.values())} for k, v in ui.items()}
     d = open(os.path.join(game, 'ACT', ACT_FILES[3]), 'rb').read()
+    models = gameid.detect(game) == 'swd4'
     out = {}
     for slot, (off, size) in read_index(d).items():
         a = d[off:off + size]
@@ -115,7 +133,7 @@ def main(game, ext):
             o, ln = struct.unpack_from('<IH', a, 2 + 6 * q)
             if not ln:
                 continue
-            frames, loop = anim(a[o:o + ln], dirs)
+            frames, loop = anim(a[o:o + ln], dirs, models)
             if frames:
                 qqs[str(q)] = {'frames': [[f[0], f[1], round(f[2], 2), round(f[3], 2), f[4]] + ([f[5]] if f[5] else []) for f in frames], 'loop': loop}
         if qqs:

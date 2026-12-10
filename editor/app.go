@@ -28,13 +28,35 @@ import (
 type Config struct {
 	GameRoot string `json:"gameRoot"` // 复刻工程根目录 (含 godot/、extracted/)
 	Godot    string `json:"godot"`    // Godot 可执行文件
+	Game     string `json:"game"`     // 上次浏览 / 编辑的游戏 ("czt" 苍之涛 / "swd4" 黑龙), 空 = 苍之涛
+}
+
+// 编辑器支持的游戏 (同游戏端 GameProfiles: id、设置里记原版 / 提取目录的节)
+type gameDef struct {
+	ID      string
+	Name    string
+	Section string
+}
+
+var games = []gameDef{
+	{"czt", "轩辕剑外传·苍之涛", "paths"},
+	{"swd4", "轩辕剑肆·黑龙舞兮云飞扬", "paths_swd4"},
+}
+
+func findGame(id string) (gameDef, bool) {
+	for _, g := range games {
+		if g.ID == id {
+			return g, true
+		}
+	}
+	return gameDef{}, false
 }
 
 type App struct {
 	ctx     context.Context
 	cfg     Config
 	mu      sync.Mutex
-	store   *gamedata.Store
+	stores  map[string]*gamedata.Store // 游戏 id → 数据 (几部游戏各读各的)
 	projDir string // 当前工程目录 (/project/ 预览自定义模型用)
 }
 
@@ -64,6 +86,16 @@ func (a *App) startup(ctx context.Context) {
 	if !isGameRoot(a.cfg.GameRoot) {
 		a.cfg.GameRoot = findGameRoot()
 	}
+	if _, ok := findGame(a.cfg.Game); !ok {
+		a.cfg.Game = "czt"
+	}
+}
+
+func (a *App) game() string {
+	if _, ok := findGame(a.cfg.Game); ok {
+		return a.cfg.Game
+	}
+	return "czt"
 }
 
 // findGameRoot: 不用玩家选 —— 从编辑器程序所在位置、当前目录往上找复刻工程 (含 godot/project.godot,
@@ -99,18 +131,41 @@ func isGameRoot(dir string) bool {
 	if _, err := os.Stat(filepath.Join(dir, "godot", "project.godot")); err != nil {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(extractedDir(dir), "game", "maps.json"))
+	for _, g := range games { // 任一部游戏有数据就算 (玩家可能只有黑龙)
+		if hasData(dir, g.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasData(root, game string) bool {
+	d := gameDataDir(root, game)
+	if d == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(d, "game", "maps.json"))
 	return err == nil
 }
 
-// extractedDir: 提取数据的位置, 规则同游戏 (godot/scripts/game.gd _load_paths):
-// 用户设置 user://settings.cfg > 工程里的 godot/local_paths.cfg > 默认 <工程>/extracted
-func extractedDir(root string) string {
-	dir := filepath.Join(root, "extracted")
-	if v := cfgValue(filepath.Join(root, "godot", "local_paths.cfg"), "paths", "extracted_dir"); v != "" {
+// extractedDir: 苍之涛提取数据的位置 (老接口)
+func extractedDir(root string) string { return gameDataDir(root, "czt") }
+
+// gameDataDir: 某部游戏提取数据的位置, 规则同游戏 (godot/scripts/game.gd _load_paths, 设置节按 GameProfiles paths_section):
+// 用户设置 user://settings.cfg > 工程里的 godot/local_paths.cfg > 默认 (苍之涛 <工程>/extracted; 黑龙没有默认, 要先在游戏里提取)
+func gameDataDir(root, game string) string {
+	g, ok := findGame(game)
+	if !ok {
+		return ""
+	}
+	dir := ""
+	if game == "czt" {
+		dir = filepath.Join(root, "extracted")
+	}
+	if v := cfgValue(filepath.Join(root, "godot", "local_paths.cfg"), g.Section, "extracted_dir"); v != "" {
 		dir = v
 	}
-	if v := cfgValue(godotUserSettings(root), "paths", "extracted_dir"); v != "" {
+	if v := cfgValue(godotUserSettings(root), g.Section, "extracted_dir"); v != "" {
 		dir = v
 	}
 	return dir
@@ -162,17 +217,25 @@ func (a *App) saveConfig() error {
 func (a *App) data() (*gamedata.Store, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.store != nil {
-		return a.store, nil
+	gid := a.game()
+	if s := a.stores[gid]; s != nil {
+		return s, nil
 	}
 	if !isGameRoot(a.cfg.GameRoot) {
 		return nil, errors.New("还没有找到游戏数据，请先选择复刻工程目录")
 	}
-	s, err := gamedata.Open(extractedDir(a.cfg.GameRoot))
+	if !hasData(a.cfg.GameRoot, gid) {
+		g, _ := findGame(gid)
+		return nil, fmt.Errorf("还没有《%s》的提取数据：先在游戏里选这部游戏、按提示提取素材（设置节 [%s] extracted_dir）", g.Name, g.Section)
+	}
+	s, err := gamedata.OpenGame(gameDataDir(a.cfg.GameRoot, gid), gid)
 	if err != nil {
 		return nil, err
 	}
-	a.store = s
+	if a.stores == nil {
+		a.stores = map[string]*gamedata.Store{}
+	}
+	a.stores[gid] = s
 	if ops, err := s.Opcodes(); err == nil { // 校验方案里的指令要知道哪些参数是跳转
 		m := map[string]string{}
 		for name, o := range ops {
@@ -185,8 +248,17 @@ func (a *App) data() (*gamedata.Store, error) {
 
 // ---------------- 状态 / 设置 ----------------
 
+type GameStatus struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	DataOK bool   `json:"dataOk"`
+	Dir    string `json:"dir"` // 提取数据目录 (找不到为空)
+}
+
 type Status struct {
-	GameRoot  string `json:"gameRoot"`
+	Game      string       `json:"game"`  // 当前游戏
+	Games     []GameStatus `json:"games"` // 支持的游戏和各自有没有数据
+	GameRoot  string       `json:"gameRoot"`
 	DataOK    bool   `json:"dataOk"`
 	Error     string `json:"error"`
 	Godot     string `json:"godot"`
@@ -195,7 +267,14 @@ type Status struct {
 }
 
 func (a *App) GetStatus() Status {
-	st := Status{GameRoot: a.cfg.GameRoot, Godot: a.cfg.Godot}
+	st := Status{Game: a.game(), GameRoot: a.cfg.GameRoot, Godot: a.cfg.Godot}
+	for _, g := range games {
+		gs := GameStatus{ID: g.ID, Name: g.Name}
+		if a.cfg.GameRoot != "" && hasData(a.cfg.GameRoot, g.ID) {
+			gs.DataOK, gs.Dir = true, gameDataDir(a.cfg.GameRoot, g.ID)
+		}
+		st.Games = append(st.Games, gs)
+	}
 	if _, err := a.data(); err != nil {
 		st.Error = err.Error()
 	} else {
@@ -210,6 +289,21 @@ func (a *App) GetStatus() Status {
 	return st
 }
 
+// SetGame: 切换浏览 / 编辑的游戏 (打开方案时按方案的 target 自动切)
+func (a *App) SetGame(id string) error {
+	if _, ok := findGame(id); !ok {
+		return fmt.Errorf("不认识的游戏 %q", id)
+	}
+	a.mu.Lock()
+	a.cfg.Game = id
+	a.mu.Unlock()
+	return a.saveConfig()
+}
+
+func (a *App) isSWD4() bool { return a.game() == "swd4" }
+
+var errSWD4 = errors.New("黑龙暂不支持这个功能")
+
 // ChooseGameRoot: 选复刻工程目录 (取消返回空字符串)
 func (a *App) ChooseGameRoot() (string, error) {
 	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择复刻工程目录（含 godot 和 extracted）"})
@@ -217,10 +311,10 @@ func (a *App) ChooseGameRoot() (string, error) {
 		return "", err
 	}
 	if !isGameRoot(dir) {
-		return "", errors.New("这个目录里没有 godot/project.godot 和 extracted/game/maps.json")
+		return "", errors.New("这个目录里没有 godot/project.godot，或者找不到任何一部游戏的提取数据")
 	}
 	a.mu.Lock()
-	a.cfg.GameRoot, a.store = dir, nil
+	a.cfg.GameRoot, a.stores = dir, nil
 	a.mu.Unlock()
 	return dir, a.saveConfig()
 }
@@ -268,6 +362,9 @@ func (a *App) FloorAt(mapID int, x, z, yHint float64) Floor {
 
 // ListItems: 原版物品 (新建 mod 物品时选复制哪个)
 func (a *App) ListItems() ([]gamedata.Item, error) {
+	if a.isSWD4() {
+		return nil, errSWD4
+	}
 	s, err := a.data()
 	if err != nil {
 		return nil, err
@@ -281,11 +378,17 @@ func (a *App) ListChapters() ([]gamedata.Chapter, error) {
 	if err != nil {
 		return nil, err
 	}
+	if a.isSWD4() { // 黑龙没有剧情快照: 按事件文件列原版事件
+		return s.SWD4Chapters()
+	}
 	return s.StoryLine()
 }
 
 // GetSnapshot: 事件开始前那一刻在场的角色 (没有快照返回 null)
 func (a *App) GetSnapshot(eid int) (*gamedata.Snapshot, error) {
+	if a.isSWD4() {
+		return nil, nil
+	}
 	s, err := a.data()
 	if err != nil {
 		return nil, err
@@ -295,6 +398,9 @@ func (a *App) GetSnapshot(eid int) (*gamedata.Snapshot, error) {
 
 // PlayEvent: 播放预览 —— 从剧情快照 (事件开始前那一刻) 启动游戏播这个事件; 传了方案就连方案一起加载 (看改过的效果)
 func (a *App) PlayEvent(eid int, p *project.Project) error {
+	if a.isSWD4() {
+		return errors.New("黑龙还没有剧情快照，暂不能播放预览")
+	}
 	s, err := a.data()
 	if err != nil {
 		return err
@@ -353,6 +459,9 @@ func (a *App) ListOpcodes() (map[string]gamedata.Opcode, error) {
 
 // GetMembers: 三名队员的原版数据和原版开局 (改队员 / 开局时参考)
 func (a *App) GetMembers() (map[string]any, error) {
+	if a.isSWD4() {
+		return nil, errSWD4
+	}
 	s, err := a.data()
 	if err != nil {
 		return nil, err
@@ -366,6 +475,9 @@ func (a *App) GetMembers() (map[string]any, error) {
 
 // ListSkills: 原版技能 (复制成新技能 / 改原版技能)
 func (a *App) ListSkills() ([]gamedata.Skill, error) {
+	if a.isSWD4() {
+		return nil, errSWD4
+	}
 	s, err := a.data()
 	if err != nil {
 		return nil, err
@@ -375,6 +487,9 @@ func (a *App) ListSkills() ([]gamedata.Skill, error) {
 
 // ListMonsters: 原版怪物 (新建 mod 怪物时选复制哪只; 战斗站位选怪物)
 func (a *App) ListMonsters() ([]gamedata.Monster, error) {
+	if a.isSWD4() {
+		return nil, errSWD4
+	}
 	s, err := a.data()
 	if err != nil {
 		return nil, err
@@ -384,6 +499,9 @@ func (a *App) ListMonsters() ([]gamedata.Monster, error) {
 
 // ListBattlefields: 原版普通战场 (新建 mod 战斗时选底子)
 func (a *App) ListBattlefields() ([]gamedata.Battlefield, error) {
+	if a.isSWD4() {
+		return nil, errSWD4
+	}
 	s, err := a.data()
 	if err != nil {
 		return nil, err
@@ -411,6 +529,7 @@ func (a *App) NewProject(dir string, m project.Manifest) (*project.Project, erro
 	p, err := project.New(dir, m)
 	if err == nil {
 		a.projDir = dir
+		a.SetGame(p.Manifest.GameID()) // 方案适用哪部游戏, 编辑器就读哪部的数据
 	}
 	return p, err
 }
@@ -418,9 +537,26 @@ func (a *App) NewProject(dir string, m project.Manifest) (*project.Project, erro
 func (a *App) OpenProject(dir string) (*project.Project, error) {
 	p, err := project.Open(dir)
 	if err == nil {
+		if _, ok := findGame(p.Manifest.GameID()); !ok {
+			return nil, fmt.Errorf("这个方案的适用游戏 %q 编辑器不认识", p.Manifest.GameID())
+		}
 		a.projDir = dir
+		a.SetGame(p.Manifest.GameID())
 	}
 	return p, err
+}
+
+// ListProjectFiles: 方案目录里会被打包的内容文件 (黑龙方案手写的 events.json / maps/ …)
+func (a *App) ListProjectFiles(p project.Project) ([]project.RawFile, error) {
+	if p.Dir == "" {
+		return nil, errors.New("工程目录为空")
+	}
+	return p.RawFiles()
+}
+
+// RevealDir: 在访达里打开方案目录 (黑龙方案手写文件用)
+func (a *App) RevealDir(dir string) error {
+	return exec.Command("open", dir).Start()
 }
 
 func (a *App) SaveProject(p project.Project) error {
@@ -509,8 +645,13 @@ func (a *App) PlayTest(p project.Project, mapID int, pos [3]float64) error {
 	if _, err := os.Stat(a.cfg.Godot); err != nil {
 		return fmt.Errorf("找不到 Godot：%s", a.cfg.Godot)
 	}
-	cmd := exec.Command(a.cfg.Godot, "--path", filepath.Join(a.cfg.GameRoot, "godot"), "res://scenes/field.tscn", "--",
-		"--mod="+p.Dir, fmt.Sprintf("--map=%d", mapID), fmt.Sprintf("--pos=%d,%d,%d", int(pos[0]), int(pos[1]), int(pos[2])))
+	args := []string{"--path", filepath.Join(a.cfg.GameRoot, "godot"), "res://scenes/field.tscn", "--", "--mod=" + p.Dir, fmt.Sprintf("--map=%d", mapID)}
+	if p.Raw() { // 黑龙方案: 指定游戏, 进地图默认位置 (方案里的 NPC 是手写的, 编辑器不知道放在哪)
+		args = append(args, "--game="+p.Manifest.GameID())
+	} else {
+		args = append(args, fmt.Sprintf("--pos=%d,%d,%d", int(pos[0]), int(pos[1]), int(pos[2])))
+	}
+	cmd := exec.Command(a.cfg.Godot, args...)
 	cmd.Dir = filepath.Join(a.cfg.GameRoot, "godot")
 	return cmd.Start()
 }
@@ -627,7 +768,7 @@ func (a *App) assetHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(extractedDir(a.cfg.GameRoot), rel))
+		http.ServeFile(w, r, filepath.Join(gameDataDir(a.cfg.GameRoot, a.game()), rel))
 	})
 }
 

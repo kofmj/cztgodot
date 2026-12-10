@@ -14,7 +14,9 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { CircleAlertIcon, CircleCheckIcon, FolderOpenIcon, MousePointer2Icon, PackageIcon, PlayIcon, PlusIcon, SaveIcon, UserPlusIcon, XIcon, LockIcon, PencilIcon } from "lucide-react"
 import { api, errText } from "@/lib/api"
-import type { GameEvent, Issue, MapDetail, MapInfo, Model, NPC, Project, Selection, Snapshot, Status, StoryEvent } from "@/lib/types"
+import type { GameEvent, GameId, Issue, MapDetail, MapInfo, Model, NPC, Project, Selection, Snapshot, Status, StoryEvent } from "@/lib/types"
+import { GAME_NAMES, gameOf } from "@/lib/types"
+import { Swd4Sidebar, Swd4Unsupported } from "@/components/editor/Swd4Panel"
 import { Viewport } from "@/components/editor/Viewport"
 import { Sidebar } from "@/components/editor/Sidebar"
 import { Inspector } from "@/components/editor/Inspector"
@@ -31,10 +33,25 @@ import { CodeEditor } from "@/components/editor/CodeEditor"
 
 const nextLocal = (xs: { local: number }[]) => xs.reduce((m, x) => Math.max(m, x.local), 0) + 1
 
-function StartScreen({ status, onNew, onOpen, onFixRoot, opening }: { status: Status | null; onNew: () => void; onOpen: () => void; onFixRoot: () => void; opening: boolean }) {
+/** 选浏览 / 新建方案用哪部游戏的数据 (打开方案时按方案的适用游戏自动切) */
+function GameSwitch({ status, onGame, disabled }: { status: Status | null; onGame: (id: GameId) => void; disabled?: boolean }) {
+  if (!status?.games?.length) return null
+  return (
+    <ToggleGroup type="single" size="sm" variant="outline" value={status.game} disabled={disabled} onValueChange={(v) => v && v !== status.game && onGame(v as GameId)}>
+      {status.games.map((g) => (
+        <ToggleGroupItem key={g.id} value={g.id} title={g.dataOk ? g.dir : "还没有这部游戏的提取数据"}>
+          {GAME_NAMES[g.id] ?? g.name}{!g.dataOk && <span className="text-[10px] text-muted-foreground">（无数据）</span>}
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
+  )
+}
+
+function StartScreen({ status, onNew, onOpen, onFixRoot, opening, onGame }: { status: Status | null; onNew: () => void; onOpen: () => void; onFixRoot: () => void; opening: boolean; onGame: (id: GameId) => void }) {
   return (
     <div className="flex h-full items-center justify-center">
       <div className="w-[480px] space-y-4">
+        <div className="flex justify-center"><GameSwitch status={status} onGame={onGame} /></div>
         {status && !status.dataOk && (
           <Alert variant="destructive">
             <CircleAlertIcon />
@@ -48,7 +65,7 @@ function StartScreen({ status, onNew, onOpen, onFixRoot, opening }: { status: St
         <Empty className="border">
           <EmptyHeader>
             <EmptyMedia variant="icon"><PackageIcon /></EmptyMedia>
-            <EmptyTitle>苍之涛 · 工坊编辑器</EmptyTitle>
+            <EmptyTitle>{GAME_NAMES[status?.game ?? "czt"]} · 工坊编辑器</EmptyTitle>
             <EmptyDescription>在原版地图上放 NPC、写对话和奖励，试玩后打包成 .pod 分享。</EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="flex-row justify-center gap-2">
@@ -57,7 +74,7 @@ function StartScreen({ status, onNew, onOpen, onFixRoot, opening }: { status: St
             ) : (
               <>
                 <Button disabled={!status.dataOk} onClick={onNew}><PlusIcon />新建方案</Button>
-                <Button variant="outline" disabled={!status.dataOk || opening} onClick={onOpen}>{opening ? <Spinner /> : <FolderOpenIcon />}打开方案</Button>
+                <Button variant="outline" disabled={opening} onClick={onOpen}>{opening ? <Spinner /> : <FolderOpenIcon />}打开方案</Button>
               </>
             )}
           </EmptyContent>
@@ -123,8 +140,9 @@ export default function App() {
   const activeEvent = !project || side === "orig" ? origEvent?.id ?? null : selection?.kind === "override" ? selection.id : null
   useEffect(() => {
     if (!status?.dataOk) return
+    if (status.game === "swd4") { setSnapIds(new Set()); return }   // 黑龙没有剧情快照
     api.listChapters().then((chs) => setSnapIds(new Set(chs.flatMap((c) => c.events).filter((e) => e.reached).map((e) => e.id)))).catch(() => {})
-  }, [status?.dataOk])
+  }, [status?.dataOk, status?.game])
   useEffect(() => {
     if (activeEvent === null) { setSnap(null); return }
     let alive = true
@@ -137,6 +155,18 @@ export default function App() {
   }, [activeEvent])
 
   const refreshStatus = useCallback(() => api.status().then(setStatus).catch((e) => toast.error(errText(e))), [])
+  // 切换游戏: 换一套原版数据 (地图 / 事件 / 模型都重新读)
+  const resetGameData = () => { setMaps(null); setModels(null); setMapId(null); setDetail(null); setOrigEvent(null); setSnap(null) }
+  const switchGame = async (id: GameId) => {
+    try {
+      await api.setGame(id)
+      resetGameData()
+      await refreshStatus()
+    } catch (e) {
+      toast.error("切换游戏失败", { description: errText(e) })
+    }
+  }
+  const raw = !!project && gameOf(project.manifest) !== "czt"   // 黑龙方案: 只管基础信息和打包, 内容文件手写
   useEffect(() => { refreshStatus() }, [refreshStatus])
   // 开发服务器 (devserver.go) 截图用: ?open=1 自动打开 DEV_DIR 工程, ?select=npc:1 选中
   const dev = window as unknown as { __devAutoOpen?: boolean; __devSelect?: string }
@@ -194,11 +224,21 @@ export default function App() {
   const update = (p: Project) => { setProject(p); setDirty(true) }
   const loaded = (p: Project) => {
     p = { ...p, models: p.models ?? [], npcs: p.npcs.map((n) => ({ ...n, model: n.model ?? 0 })) }
+    const g = gameOf(p.manifest)
+    if (g !== status?.game) resetGameData()   // 后端已按方案的适用游戏切换数据
+    refreshStatus()
     setProject(p)
     setDirty(false)
     setSelection({ kind: "manifest" })
     setEventLocal(p.events[0]?.local ?? null)
-    setMapId(p.npcs[0]?.map ?? 12201)
+    if (g === "czt") setMapId(p.npcs[0]?.map ?? 12201)
+    else {   // 黑龙: 打开手写的第一张地图文件 (没有就等作者在「原版」里选)
+      setMapId(null)
+      api.listProjectFiles(p).then((fs) => {
+        const f = fs.find((x) => /^maps\/\d+\.json$/.test(x.path))
+        if (f) setMapId(Number(f.path.slice(5, -5)))
+      }).catch(() => {})
+    }
   }
   const guard = (fn: () => void) => (dirty ? setConfirmClose(() => fn) : fn())
 
@@ -242,7 +282,7 @@ export default function App() {
   const play = async () => {
     if (!project || mapId === null) return
     const n = project.npcs.find((x) => selection?.kind === "npc" && x.local === selection.local) ?? project.npcs.find((x) => x.map === mapId)
-    const pos: [number, number, number] = n ? [n.pos[0], n.pos[1], n.pos[2] + 120] : [0, 0, 0]
+    const pos: [number, number, number] = n ? [n.pos[0], n.pos[1], n.pos[2] + 120] : [0, 0, 0]   // 黑龙方案不用 (进地图默认位置)
     setBusy("play")
     try {
       await api.playTest(project, n?.map ?? mapId, pos)
@@ -407,7 +447,7 @@ export default function App() {
     <Button size="sm" variant="outline" disabled={!(snapIds.has(id) || (snap?.event === id)) || !status?.godotOk} onClick={() => playPreview(id)}
       title={snapIds.has(id) ? "从这段剧情开始前的那一刻在游戏里播放" : snap?.event === id ? `借用事件 #${snap.borrowed} 的快照（同一张地图）在游戏里播放` : "这张地图还没有剧情快照"}><PlayIcon />播放预览</Button>
   )
-  const origBrowser = <OrigBrowser maps={maps} mapId={mapId} eventId={origEvent?.id ?? null} onMap={(id) => setMapId(id)} onEvent={pickOrig} />
+  const origBrowser = <OrigBrowser key={status?.game ?? "czt"} game={status?.game ?? "czt"} maps={maps} mapId={mapId} eventId={origEvent?.id ?? null} onMap={(id) => setMapId(id)} onEvent={pickOrig} />
   const viewport = (
     <div className="relative h-full">
       {mapId === null ? (
@@ -421,7 +461,7 @@ export default function App() {
           snapCam={snap && activeEvent === snap.event && snap.map === mapId ? snap.cam : null}
           onPlace={placeNpc} onSelect={(l) => project && (l === null ? setSelection(null) : setSelection({ kind: "npc", local: l }))} />
       )}
-      {project && mapId !== null && side === "mod" && (
+      {project && !raw && mapId !== null && side === "mod" && (
         <div className="absolute top-3 left-3 flex items-center gap-2 rounded-lg border bg-card/90 p-1 backdrop-blur">
           <ToggleGroup type="single" value={tool} onValueChange={(v) => v && setTool(v as typeof tool)} size="sm">
             <ToggleGroupItem value="select" aria-label="选择"><MousePointer2Icon />选择</ToggleGroupItem>
@@ -452,7 +492,7 @@ export default function App() {
     if (!status?.dataOk) {
       return (
         <div className="h-screen bg-background">
-          <StartScreen status={status} onNew={() => setNewOpen(true)} onOpen={open} opening={busy === "open"}
+          <StartScreen status={status} onNew={() => setNewOpen(true)} onOpen={open} opening={busy === "open"} onGame={switchGame}
             onFixRoot={() => api.chooseGameRoot().then((d) => d && refreshStatus()).catch((e) => toast.error(errText(e)))} />
         </div>
       )
@@ -460,8 +500,9 @@ export default function App() {
     return (
       <div className="grid h-screen grid-rows-[48px_1fr] bg-background text-foreground">
         <header className="flex items-center gap-2 border-b bg-card px-3" style={{ ["--wails-draggable" as string]: "drag" }}>
-          <span className="pl-16 font-semibold tracking-wider text-primary">苍之涛 · 工坊编辑器</span>
+          <span className="pl-16 font-semibold tracking-wider text-primary">{GAME_NAMES[status?.game ?? "czt"]} · 工坊编辑器</span>
           <Badge variant="outline" className="gap-1 font-normal"><LockIcon className="size-3" />原版 · 只读</Badge>
+          <GameSwitch status={status} onGame={switchGame} />
           <div className="flex-1" />
           <span className="text-xs text-muted-foreground">要修改原版内容，先新建一个方案</span>
           <Button size="sm" onClick={() => setNewOpen(true)}><PlusIcon />新建方案</Button>
@@ -480,7 +521,7 @@ export default function App() {
           <ResizableHandle />
           <ResizablePanel defaultSize="20" minSize={240}><OrigInfo e={origEvent} hasProject={false} snapMap={snap && snap.event === origEvent?.id ? (maps?.find((m) => m.id === snap.map)?.title ?? String(snap.map)) : null} /></ResizablePanel>
         </ResizablePanelGroup>
-        <NewProjectDialog open={newOpen} onOpenChange={setNewOpen} onCreated={(p) => { loaded(p); toast.success("方案已创建") }} />
+        <NewProjectDialog status={status} open={newOpen} onOpenChange={setNewOpen} onCreated={(p) => { loaded(p); toast.success("方案已创建") }} />
       </div>
     )
   }
@@ -489,7 +530,7 @@ export default function App() {
     <div className="grid h-screen grid-rows-[48px_1fr_28px] bg-background text-foreground">
       {/* 工具栏 */}
       <header className="flex items-center gap-2 border-b bg-card px-3" style={{ ["--wails-draggable" as string]: "drag" }}>
-        <span className="pl-16 font-semibold tracking-wider text-primary">苍之涛 · 工坊编辑器</span>
+        <span className="pl-16 font-semibold tracking-wider text-primary">{GAME_NAMES[gameOf(project.manifest)]} · 工坊编辑器</span>
         <Badge variant="outline" className="font-normal">{project.manifest.name || "未命名"} · {project.manifest.id} · v{project.manifest.version}{dirty ? " · 未保存" : ""}</Badge>
         <div className="flex-1" />
         <Button variant="ghost" size="sm" onClick={() => setIssuesOpen(true)}>
@@ -502,13 +543,14 @@ export default function App() {
           </TooltipTrigger>
           <TooltipContent>保存 <Kbd>⌘S</Kbd></TooltipContent>
         </Tooltip>
-        <Button size="sm" className="bg-emerald-700 text-white hover:bg-emerald-600" disabled={!!busy || counts.err > 0 || !status?.godotOk} onClick={play}>
+        <Button size="sm" className="bg-emerald-700 text-white hover:bg-emerald-600" disabled={!!busy || counts.err > 0 || !status?.godotOk || mapId === null} onClick={play}
+          title={raw ? "用开发模式加载方案，进当前地图的默认位置" : undefined}>
           {busy === "play" ? <Spinner /> : <PlayIcon />}试玩
         </Button>
         <Button size="sm" variant="outline" disabled={!!busy || counts.err > 0} onClick={pack}>{busy === "pack" ? <Spinner /> : <PackageIcon />}打包 .pod</Button>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon-sm" aria-label="关闭方案" onClick={() => guard(() => { setProject(null); setMaps(null); setMapId(null) })}><XIcon /></Button>
+            <Button variant="ghost" size="icon-sm" aria-label="关闭方案" onClick={() => guard(() => { setProject(null); resetGameData() })}><XIcon /></Button>
           </TooltipTrigger>
           <TooltipContent>关闭方案</TooltipContent>
         </Tooltip>
@@ -522,7 +564,7 @@ export default function App() {
             <ToggleGroupItem value="orig" className="flex-1"><LockIcon />原版</ToggleGroupItem>
           </ToggleGroup>
           <div className="min-h-0 flex-1">
-          {side === "orig" ? origBrowser : <Sidebar project={project} maps={maps} mapId={mapId} selection={selection}
+          {side === "orig" ? origBrowser : raw ? <Swd4Sidebar project={project} selected={selection?.kind === "manifest"} onManifest={() => setSelection({ kind: "manifest" })} /> : <Sidebar project={project} maps={maps} mapId={mapId} selection={selection}
             onMap={(id) => { setMapId(id); setTool("select") }}
             onSelect={(s) => { setSelection(s); if (s?.kind === "event") setEventLocal(s.local) }}
             onAddEvent={() => { const local = nextLocal(project.events); update({ ...project, events: [...project.events, { local, name: `事件 ${local}`, blocks: [] }] }); setEventLocal(local); setSelection({ kind: "event", local }) }}
@@ -552,6 +594,7 @@ export default function App() {
             <ResizablePanel defaultSize="38" minSize={160}>
               {side === "orig" ? (
                 <EventViewer id={origEvent?.id ?? null} maps={maps} action={(info) => {
+                  if (raw) return playButton(info.id)   // 黑龙方案: 改原版事件请手写 overrides.json
                   const has = project.overrides.some((o) => o.id === info.id)
                   return (<>{playButton(info.id)}
                     <Button size="sm" variant={has ? "outline" : "default"} onClick={() => {
@@ -565,6 +608,8 @@ export default function App() {
                     }}><PencilIcon />{has ? "在方案里打开" : "复制到方案修改"}</Button></>
                   )
                 }} />
+              ) : raw ? (
+                <Swd4Unsupported />
               ) : selection?.kind === "override" && project.overrides.some((o) => o.id === selection.id) ? (
                 <CodeEditor ov={project.overrides.find((o) => o.id === selection.id)!} p={project} maps={maps} action={playButton(selection.id)}
                   onChange={(no) => update({ ...project, overrides: project.overrides.map((o) => (o.id === no.id ? no : o)) })} />
@@ -577,7 +622,7 @@ export default function App() {
         </ResizablePanel>
         <ResizableHandle />
         <ResizablePanel defaultSize="22" minSize={260}>
-          {side === "orig" ? <OrigInfo e={origEvent} hasProject snapMap={snap && snap.event === origEvent?.id ? (maps?.find((m) => m.id === snap.map)?.title ?? String(snap.map)) : null} /> : <Inspector project={project} selection={selection} models={models} onProject={update}
+          {side === "orig" ? <OrigInfo e={origEvent} hasProject snapMap={snap && snap.event === origEvent?.id ? (maps?.find((m) => m.id === snap.map)?.title ?? String(snap.map)) : null} /> : <Inspector project={project} selection={raw ? { kind: "manifest" } : selection} models={models} onProject={update}
             onDeleteNpc={(l) => { update({ ...project, npcs: project.npcs.filter((n) => n.local !== l) }); setSelection(null); toast("已删除 NPC") }}
             onDeleteQuest={(l) => { update({ ...project, quests: project.quests.filter((x) => x.local !== l) }); setSelection(null); toast("已删除任务") }}
             onDeleteItem={(l) => { update({ ...project, items: project.items.filter((x) => x.local !== l) }); setSelection(null); toast("已删除物品") }}

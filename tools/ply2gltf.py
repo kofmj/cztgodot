@@ -48,14 +48,16 @@ def alpha_bleed(img):
     a[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
     return Image.fromarray(a, 'RGBA')
 
-def dedup_tris(idx, pos, uv):
-    """去掉位置和贴图坐标都相同的重复三角形 (原模型双面的面常常正反各存一份; 已经 doubleSided,
-    两份共面会深度打架, 远处看就是一闪一闪的光点; 305 个角色模型里 128 个有, 共约 5600 个面)"""
+def dedup_tris(idx, pos, uv, seg):
+    """去掉同一骨骼段上位置和贴图坐标都相同的重复三角形 (原模型双面的面常常正反各存一份; 已经 doubleSided,
+    两份共面会深度打架, 远处看就是一闪一闪的光点; 305 个角色模型里 128 个有, 共约 5600 个面)。
+    顶点坐标是骨骼段局部的, 必须连段号一起比: 以前只比坐标, 不同段上局部几何相同的部件被当成重复删掉
+    (黑龙 ACT 1098 五人士兵小队只剩第一个人完整; 苍之涛 256 个 PLY 共 15100 个面, 例 MGC00101 只剩三分之一)"""
     tri = idx.reshape(-1, 3)
     seen = set()
     keep = []
     for t in tri:
-        k = tuple(sorted((tuple(np.round(pos[v], 2)), tuple(np.round(uv[v], 3))) for v in t))
+        k = tuple(sorted((int(seg[v]), tuple(np.round(pos[v], 2)), tuple(np.round(uv[v], 3))) for v in t))
         if k in seen:
             continue
         seen.add(k)
@@ -275,7 +277,7 @@ def export(game, names, out, fps=20.0, clips=None, sidecar=False):
             continue  # 材质组 flags 高字节非 0 = 挂点标记组, 原版绘制循环直接跳过 (0x4172e0 / 0x417edf: test flags, 0xff000000)
         if not target_arrays:
             # 有逐帧变形的模型不去重: 变形特效的多份几何在基准帧常常完全重叠 (例 破命 MGC00273 的 18 道地光), 去重会把它们删掉
-            idx = dedup_tris(idx, m.verts[:, :3], uv_v)
+            idx = dedup_tris(idx, m.verts[:, :3], uv_v, seg_of)
         additive = bool(grp.flags & 1)  # bit0 = 加法混合(光效)
         key = (grp.tex, additive)
         if key not in mat_of_tex:

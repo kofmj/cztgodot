@@ -6,5 +6,7 @@
 3. 成功后得到 czt_extract.zip。告诉 Claude，由 mac 上的 tools/release.py publish --extractor-zip <这个 zip> 发布到 CNB。
    游戏启动时发现没有提取程序（或版本不是最新的）会自动下载安装到游戏目录的 extractor\ 里。
 
+同一个提取程序也提取《轩辕剑肆·黑龙》（认出 SWD4.exe 时走黑龙的步骤，需要 tools\battle_vm_swd4.json，make extractor-src 会一起同步）。
+
 目录说明：tools\ 是提取工具源码（和仓库的 tools/ 同步），godot\data\title_glyphs\masks.bin 是标题按钮字形；
 改了提取规则后需要重新从仓库同步这两处再打包。

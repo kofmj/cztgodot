@@ -20,7 +20,7 @@ try:
 except ImportError:  # 无 opencc 时保留繁体
     _cc = lambda s: s  # noqa: E731
 
-TEXT_RE = re.compile(rb'(?:[\xa1-\xf9][\x40-\x7e\xa1-\xfe]|[\x20-\x7e])*?%Q')
+TEXT_RE = re.compile(rb'(?:[\xa1-\xf9][\x40-\x7e\xa1-\xfe]|[\x20-\x7e\x09])*?%Q')   # 0x09: 黑龙 talks1-4 有一句带 Tab; 原版 0x406189 复制到 %Q 为止, 不检查字符
 
 # 操作数类型: w=u16  s=i16  d=i32(两个字)  r=rel32 跳转  a=角色 ID (名字 = Name.gll[ID-1])  m=地图 ID  f=旗标
 #             i=物品 (ObjDATA)  b=战场编号(1 起)  n=名字编号 (Name.gll[n-1])  e=事件 ID  M=曲目 ID (MAPS.DAT 曲目表)
@@ -254,7 +254,8 @@ def read_gll(path):
 
 
 def big5(raw):
-    return _cc(raw.decode('big5', 'replace'))
+    import gameid
+    return _cc(gameid.text(raw))
 
 
 def decode(d):
@@ -400,7 +401,9 @@ def disasm_text(d, ins, names):
 
 
 FILES = [('talks1-1.gll', 1, 500), ('talks1-2.gll', 501, 1000), ('talks1-3.gll', 1001, 1500),
-         ('talks1-4.gll', 1501, 2000), ('talks2.gll', 2001, 5000), ('Talks3.GLL', 5001, 7979)]
+         ('talks1-4.gll', 1501, 2000), ('talks2.gll', 2001, 5000), ('Talks3.GLL', 5001, 8000)]
+# Talks3 上限: 苍之涛的索引表正好 7979 项; 黑龙的有 8000 项 (7980–8000 有 13 个事件: 天书世界茅屋出入口 7987 / 7988、
+#   墨家大寨→无名山丘迷宫 7989 / 7990 …), 以前写死 7979 没导出来, 走到入口没反应 (玩家反馈天书茅屋进不去)
 
 
 def summarize(ins, names):
@@ -447,7 +450,32 @@ def summarize(ins, names):
     return dict(s)
 
 
+# 黑龙 (SWD4.exe) 和苍之涛操作数不同的指令 (逐条对照两边处理函数核对过, 其余 150 种长度相同)
+SWD4_OPS = {
+    0x0125: ('wwr', 'if_has_monster_goto', 'C', '两只妖怪都在设施槽里则跳转 (黑龙 0x416830–0x41687d, 10 字节; 苍之涛 wr 8 字节)'),
+    0x00ad: ('w', 'artifact_exp_all', 'C', '黑龙特有 (0x40feba → 0x49b170): 三名队员装备第 4、5 格的法宝修练值 +w (没有记录先建 0x470600, 满 10 另处理), 让出一帧; 苍之涛走默认分支'),
+}
+
+
+def use_game(game):
+    """按原版目录是哪部游戏换上该游戏的指令表 (只影响黑龙; 苍之涛原样)。
+    事件 VM: SWD4_OPS; 战斗 VM (ATK / FIGTALK): battle_vm_swd4.json 覆盖 battle_vm.json —— 同号整条替换, null 删除
+    (黑龙 ATK 解释器 0x46cb80 只有 0x00–0x54, FIGTALK 0x47e500 只有 0x01–0xd6; 逐条核对见 development.md)"""
+    import gameid
+    if gameid.detect(game) == 'swd4':
+        OPS.update(SWD4_OPS)
+        ov = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'battle_vm_swd4.json'), encoding='utf-8'))
+        for fname, vm in ov.items():
+            ops = BATTLE_VM[fname]['ops']
+            for k, v in vm.get('ops', {}).items():
+                if v is None:
+                    ops.pop(k, None)
+                else:
+                    ops[k] = v
+
+
 def main(game, out):
+    use_game(game)
     text_dir = os.path.join(os.path.dirname(os.path.abspath(out)), 'text')
     names = Names(text_dir)
     os.makedirs(out, exist_ok=True)

@@ -27,9 +27,28 @@ type Manifest struct {
 	Name        string `json:"name"`
 	Version     string `json:"version"`
 	Author      string `json:"author"`
-	Game        string `json:"game"`
+	Game        string `json:"game"`             // 适配的游戏版本号 (老字段, 例 "0.4")
+	Target      string `json:"target,omitempty"` // 适用哪部游戏 (游戏 id: "czt" 苍之涛 / "swd4" 黑龙); 没写 = 苍之涛 (老方案都没写)
 	Description string `json:"description"`
 }
+
+// 适用游戏 (GameProfiles 的 id, 同游戏端 Mods.mod_target)
+const (
+	GameCZT  = "czt"
+	GameSWD4 = "swd4"
+)
+
+// GameID: 方案适用的游戏, 没写 target 的老方案按苍之涛
+func (m Manifest) GameID() string {
+	if m.Target == "" {
+		return GameCZT
+	}
+	return m.Target
+}
+
+// Raw: 黑龙方案 —— 编辑器只管 mod.json / editor.json 和打包; 内容文件 (events.json、maps/、items.json、overrides.json…)
+// 由作者按黑龙格式手写, 保存时原样保留 (编辑器的积木 / 面板生成的是苍之涛格式, 不能套到黑龙上)
+func (p *Project) Raw() bool { return p.Manifest.GameID() != GameCZT }
 
 type NPC struct {
 	Local  int        `json:"local"` // @npc:N
@@ -289,6 +308,12 @@ func New(dir string, m Manifest) (*Project, error) {
 	if m.Game == "" {
 		m.Game = "0.4"
 	}
+	if m.Target == GameCZT {
+		m.Target = "" // 苍之涛不写 target (和老方案一样), 游戏端没写 = 苍之涛
+	}
+	if t := m.GameID(); t != GameCZT && t != GameSWD4 {
+		return nil, fmt.Errorf("不认识的适用游戏 %q", t)
+	}
 	p := &Project{Dir: dir, Manifest: m, NPCs: []NPC{}, Events: []Event{}, Flags: []Flag{}, Models: []Model{}, Items: []Item{}, Quests: []Quest{}, Monsters: []Monster{}, Battles: []Battle{}, Vars: []Var{}, Encounters: []Encounter{}, Overrides: []Override{}, NpcEdits: []NpcEdit{}, Characters: []CharEdit{}, Skills: []ModSkill{}, SkillEdits: []SkillEdit{}}
 	return p, p.Save()
 }
@@ -307,9 +332,9 @@ func Open(dir string) (*Project, error) {
 		if err := json.Unmarshal(b, &ef); err != nil {
 			return nil, fmt.Errorf("editor.json 格式不对: %w", err)
 		}
-	} else {
+	} else if p.Manifest.GameID() == GameCZT {
 		return nil, errors.New("没有 editor.json：这个 mod 不是用编辑器做的，暂不支持打开手写的 mod")
-	}
+	} // 黑龙方案本来就是手写内容 + 编辑器只管基础信息 / 打包: 没有 editor.json 也能打开
 	p.NPCs, p.Events, p.Flags, p.Models, p.Items = ef.NPCs, ef.Events, ef.Flags, ef.Models, ef.Items
 	if p.Items == nil {
 		p.Items = []Item{}
@@ -392,6 +417,9 @@ func (p *Project) Save() error {
 	}
 	if err := writeJSON(filepath.Join(p.Dir, "mod.json"), p.Manifest); err != nil {
 		return err
+	}
+	if p.Raw() { // 黑龙: 只写基础信息, 手写的内容文件原样保留 (不删 maps/*.json、不生成 events.json)
+		return writeJSON(filepath.Join(p.Dir, "editor.json"), editorFile{Format: 1})
 	}
 	if err := writeJSON(filepath.Join(p.Dir, "editor.json"), editorFile{Format: 1, NPCs: p.NPCs, Events: p.Events, Flags: p.Flags, Models: p.Models, Items: p.Items, Quests: p.Quests, Monsters: p.Monsters, Battles: p.Battles, Vars: p.Vars, Encounters: p.Encounters, Overrides: p.Overrides, NpcEdits: p.NpcEdits, Characters: p.Characters, NewGame: p.NewGame, Skills: p.Skills, SkillEdits: p.SkillEdits}); err != nil {
 		return err
@@ -527,6 +555,15 @@ func (p *Project) Validate() []Issue {
 	}
 	if strings.TrimSpace(m.Name) == "" {
 		add("error", "mod 信息", "名称不能为空")
+	}
+	if p.Raw() {
+		if t := m.GameID(); t != GameSWD4 {
+			add("error", "mod 信息", fmt.Sprintf("不认识的适用游戏 %q", t))
+		}
+		for _, is := range p.checkRawFiles() {
+			out = append(out, is)
+		}
+		return out
 	}
 	events := map[int]bool{}
 	for _, e := range p.Events {
@@ -1062,6 +1099,87 @@ func JumpTargets(ins []any) []int {
 					}
 				}
 			}
+		}
+	}
+	return out
+}
+
+// ---------------- 黑龙方案 (手写内容) ----------------
+
+// RawFile: 方案目录里的一个内容文件 (黑龙方案的文件清单)
+type RawFile struct {
+	Path string `json:"path"` // 相对方案目录, 用 /
+	Size int    `json:"size"`
+	Kind string `json:"kind"` // 中文说明 (事件 / 地图 / 物品 …), 不认识的为空
+}
+
+var rawKinds = map[string]string{
+	"events.json": "新事件", "overrides.json": "改原版事件", "models.json": "自定义模型", "items.json": "物品",
+	"quests.json": "任务", "monsters.json": "怪物", "battles.json": "战斗", "skills.json": "技能",
+	"characters.json": "队员", "newgame.json": "开局", "tweaks.json": "界面 / 操作微调", "preview.png": "封面",
+}
+
+// RawFiles: 方案目录里会被打包的文件 (不含 mod.json / editor.json、隐藏文件)
+func (p *Project) RawFiles() ([]RawFile, error) {
+	out := []RawFile{}
+	err := filepath.WalkDir(p.Dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") && path != p.Dir {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, _ := filepath.Rel(p.Dir, path)
+		rel = filepath.ToSlash(rel)
+		if rel == "mod.json" || rel == "editor.json" || strings.HasSuffix(rel, ".tmp") {
+			return nil
+		}
+		info, _ := d.Info()
+		f := RawFile{Path: rel, Kind: rawKinds[rel]}
+		if info != nil {
+			f.Size = int(info.Size())
+		}
+		switch {
+		case strings.HasPrefix(rel, "maps/") && strings.HasSuffix(rel, ".json"):
+			f.Kind = "地图 " + strings.TrimSuffix(strings.TrimPrefix(rel, "maps/"), ".json")
+		case strings.HasPrefix(rel, "models/"):
+			f.Kind = "模型文件"
+		}
+		out = append(out, f)
+		return nil
+	})
+	return out, err
+}
+
+// checkRawFiles: 黑龙方案的手写文件只做格式检查 (JSON 能解析、顶层是对象); 内容对不对由游戏加载时按黑龙数据校验 (ModSwd4)
+func (p *Project) checkRawFiles() []Issue {
+	var out []Issue
+	if p.Dir == "" {
+		return out
+	}
+	fs, err := p.RawFiles()
+	if err != nil {
+		return append(out, Issue{"error", "方案目录", err.Error()})
+	}
+	for _, f := range fs {
+		if !strings.HasSuffix(f.Path, ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(p.Dir, filepath.FromSlash(f.Path)))
+		if err != nil {
+			out = append(out, Issue{"error", f.Path, err.Error()})
+			continue
+		}
+		var v map[string]any
+		if err := json.Unmarshal(b, &v); err != nil {
+			out = append(out, Issue{"error", f.Path, "不是 JSON 对象: " + err.Error()})
 		}
 	}
 	return out

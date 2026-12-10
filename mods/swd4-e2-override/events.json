@@ -1,0 +1,19 @@
+{
+  "1": [
+    [0, "script_begin"],
+    [2, "set_flag", 8080],
+    [4, "reset_move_speed"],
+    [6, "set_pose", 1, 0],
+    [8, "set_flag", "@flag:2"],
+    [10, "set_caption", 2158],
+    [12, "window_color", 150, 10, 10, 10],
+    [14, "text_char_spacing", 2],
+    [16, "text_line_spacing", 5],
+    [18, "text", 2158, 0, 0, 0, 0, 0, 6, 0, 0, 8192, "（方案的新事件）城里冷清，老朽也想开了。"],
+    [20, "wait_text", 2158],
+    [22, "reset_move_speed"],
+    [24, "clear_flag", 8080],
+    [26, "script_end"],
+    [28, "end"]
+  ]
+}

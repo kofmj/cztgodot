@@ -39,9 +39,15 @@ const DARK_COL := Color8(89, 63, 32)       # 调色板 14
 const CREAM := Color8(234, 217, 182)       # 调色板 22
 const GREY_COL := Color8(192, 80, 88)
 const MEMBER_NAMES := {1: "车芸", 2: "嬴诗", 3: "桓远之"}
-## 物品分类页签: [图标帧, 名称, 分类码] (0106 / 0107)
-const ITEM_TABS := [[0, "全部", []], [10, "恢复", [202]], [9, "攻击", [201]], [11, "辅助", [203]], [2, "武器", [204]],
-	[3, "防具", [205]], [4, "饰品", [206]], [6, "鞋", [208]], [5, "法宝", [207]], [8, "素材", [209]], [7, "剧情", [210, 211, 0]]]
+## 物品分类页签 (ACT 9024 第 i 个动作 = 0106 的图标帧; 选中画第 i+15 个 = 0107): [图标帧, 名称, 分类码]
+## 原版 11 个页签 (分类表 0x4e6498, 名称 = MAPS.DAT 第 19 段提示串 9+i, 0x488fdd):
+##   新品 (60000, 背包条目 +8「新得到的数量」≠ 0) / 恢復 202 / 輔助 203 / 攻擊 201 / 武器 204 / 防具 205 / 飾品 206 / 足部 208 /
+##   法寶 207 / 劇情 209 / 整理 (分类码 1, 没有物品属于它; 在这一页按确认 = 0x489b97 把新品并进普通数量再按编号排序, 提示「整理完畢!!」)
+## 背包两个数量见 Bag: 新品页列「新得到的数量」> 0 的、印 +8; 其余页只列普通数量 > 0 的、印 +6 (0x462134 / 0x48894f)
+const ITEM_TABS := [[0, "新品", []], [10, "恢复", [202]], [11, "辅助", [203]], [9, "攻击", [201]], [2, "武器", [204]],
+	[3, "防具", [205]], [4, "饰品", [206]], [6, "足部", [208]], [5, "法宝", [207]], [7, "剧情", [209]], [8, "整理", [1]]]
+const ITEM_TAB_ORG := Vector2(210, 6)   # [0x4e64b0] / [0x4e64b4]: 第 i 个页签画在 (210 + 35i, 6), 判定 x ∈ [210+35i, 236+35i), y ∈ [6, 38)
+const ITEM_SORT_TAB := 10
 ## 装备栏: [名称, 分类码] — 装备栏 0..5 = 武器 護具 飾品 足部 法寶 法寶 (档案 +0x58a..+0x594; 标签表 0x4e6170、子类表 0x4e618c, 逆向确认)
 const SLOTS := [["武器", 204], ["防具", 205], ["饰品", 206], ["鞋", 208], ["法宝", 207], ["法宝", 207]]
 
@@ -82,6 +88,10 @@ var _tab := 0
 var _isel := 0
 var _itop := 0
 var _target := -1             # 使用物品时选的队员 (下标), -1 = 还没进入选人
+var _ipop := -1               # 物品页子状态 1 ([0xc725ec] = 1)「使用 / 丟棄」小窗的选中项 [0xc725f4]; −1 = 没开
+var _idisc: Dictionary = {}   # 子状态 3:「確定要丟棄嗎? 放棄 / 確定」固定框 (Dialog.tip_layout + sel)
+var _itip := 0                # [0xc7013c]: 底下 (60,565) 提示的是第几个页签 (悬停改它, 换页签时 = 当前页签)
+var _ibounce := 0.0           # 选中页签弹跳 (0xc70160, y0 = 8)
 # 装备页
 var _who := 0
 var _slot := 0
@@ -157,13 +167,145 @@ func _process(delta: float) -> void:
 	if _msg_t > 0:
 		_msg_t -= delta
 	var m := mouse()
-	if _sub and _sub.has_method("mouse"):
+	# 0x47e7d9..0x47e7ff (主菜单每帧, 在各分页之前): 按着左 / 右键 → 清键盘模式 [0xafdc4c] (鼠标动了由 Game 清)
+	if Game.kb_mode and (Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)):
+		Game.kb_mode = false
+	# 键盘模式时分页的鼠标悬停不跑 (奇术 0x4829dd、记载 0x484150 / 0x484561 / 0x484838 / 0x484b9c、机关 0x48af50 / 0x48b515 / 0x48b71c);
+	# 天书 (own_bg) 用自己的标志 [0xea1c90], 转生台再看 [0xafdc4c] (TianshuRebirth.kb)
+	if _sub and _sub.has_method("mouse") and (_sub.has_method("own_bg") or not Game.kb_mode):
 		_sub.mouse(m, false)
+	_calc_hover(m)
+	_page_hover(m, delta)
+	_c.queue_redraw()
+
+
+## 物品页 / 装备页的鼠标悬停 (键盘模式 [0xafdc4c] 时整段不跑: 物品 0x487a7e、装备 0x480604 / 0x48035b)。原版悬停就改选中行 (换了才播 0x201),
+## 同一帧按下左键 (0x4428b1(0x100) 刚按下) 就确认这一行 —— 所以点一下 = 选中 + 确认 (见 _click_items / _click_equip)。以前这两页没有悬停
+const ITEM_ROW_X := Vector2(0xf0, 0x208)   # 物品清单行 0x487b27: x ∈ [240, 520), 第 i 行 y ∈ [98 + 25i, 123 + 25i)
+const EQ_SLOT_X := Vector2(0x190, 0x230)   # 装备栏 0x4806c0: x ∈ [400, 560), 第 i 栏 y ∈ [106 + 46i, 152 + 46i), 6 栏
+const EQ_LIST_X := Vector2(0x165, 0x22d)   # 可换装备 0x480385: x ∈ [357, 557), 下界固定 308, 第 i 行上界 334 + 25i (第 0 行 [308, 334))
+var _arrow_hold := -1.0   # 装备页箭头按住的时间 (秒); 0x44efdc(0x100) 连发: 第 1 拍, 之后超过 10 拍的 5 的倍数 (同 Pad.REPEAT)
+
+
+func _item_row_at(m: Vector2) -> int:
+	if m.x < ITEM_ROW_X.x or m.x >= ITEM_ROW_X.y:
+		return -1
+	for i in ITEM_ROWS:
+		if m.y >= 98 + 25 * i and m.y < 123 + 25 * i:
+			return i
+	return -1
+
+
+func _eq_slot_at(m: Vector2) -> int:
+	if m.x < EQ_SLOT_X.x or m.x >= EQ_SLOT_X.y:
+		return -1
+	for i in 6:
+		if m.y >= 106 + 46 * i and m.y < 152 + 46 * i:
+			return i
+	return -1
+
+
+func _eq_list_at(m: Vector2) -> int:
+	if m.x < EQ_LIST_X.x or m.x >= EQ_LIST_X.y or m.y < 308:
+		return -1
+	for i in EQ_ROWS:
+		if m.y < 334 + 25 * i:
+			return i
+	return -1
+
+
+func _page_hover(m: Vector2, delta: float) -> void:
+	if Game.kb_mode or (_sub and _sub.has_method("own_bg")):
+		_arrow_hold = -1.0
+		return
+	if page == "item" and not _idisc.is_empty():
+		for k in (_idisc.hits as Array).size():   # 0x465656: 鼠标在按钮上 → 选中
+			if (_idisc.hits[k] as Rect2).has_point(m) and int(_idisc.sel) != k:
+				_idisc.sel = k
+				Game.play_sound(0x201)
+	elif page == "item" and _ipop >= 0:
+		# 0x487bae: 子状态 1 两项 x ∈ [360, 424), y ∈ [150 + 26i, 176 + 26i) → [0xc725f4] = i (换了才 0x201)
+		var pi := _ipop_at(m)
+		if pi >= 0 and pi != _ipop:
+			Game.play_sound(0x201)
+			_ipop = pi
+	elif page == "item" and _target < 0:
+		# 0x487a97: 页签 i 悬停 → [0xc7013c] = i (底下提示换成这个页签的名字, 不换页); 离开不复原
+		var tk := _item_tab_at(m)
+		if tk >= 0:
+			_itip = tk
+		# 0x487b14: 第 i 行 (i < 一屏行数 [0xc725a0], i < 件数 [0xc725a4]) → 光标行 [0xc72598] = i (光标是窗口内的行号, 物品 = 顶行 + i)
+		var i := _item_row_at(m)
+		if i >= 0 and _itop + i < _item_list().size() and _isel != _itop + i:
+			Game.play_sound(Game.SFX_UI_SELECT)
+			_isel = _itop + i
+	elif page == "equip" and _choose:
+		# 0x48036b: 第 i 行 (i < 一屏 [0xc708b0] = 6, i < 总行数 [0xc708b4]) → 光标行 [0xc708a8] = i
+		var i := _eq_list_at(m)
+		var c: Array = _candidates(_members[_who], _slot)
+		if i >= 0 and i < c.size() and _ctop + i < c.size() and _csel != _ctop + i:
+			Game.play_sound(Game.SFX_UI_SELECT)
+			_csel = _ctop + i
+	elif page == "equip":
+		# 0x4806ad: 装备栏悬停 → [0xc70dc8] = i
+		var i := _eq_slot_at(m)
+		if i >= 0 and _slot != i:
+			Game.play_sound(Game.SFX_UI_SELECT)
+			_slot = i
+		# 0x480611 / 0x480650: 立绘面板左右箭头按住左键 (0x44efdc 连发): 左 (82..102, 84..109) 队员 −1 到 0 为止、不播音效;
+		# 右 (312..332, 84..109) 播 0x201、+1 到最后一个为止 (不循环)
+		var left := Rect2(0x52, 0x54, 0x14, 0x19).has_point(m)
+		var right := Rect2(0x138, 0x54, 0x14, 0x19).has_point(m)
+		if (left or right) and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+			var fire := false
+			if _arrow_hold < 0:
+				_arrow_hold = 0.0
+				fire = true   # 第 1 拍
+			else:
+				var n0 := int(_arrow_hold / Pad.TICK) + 1
+				_arrow_hold += delta
+				for n in range(n0 + 1, int(_arrow_hold / Pad.TICK) + 2):
+					if n > 10 and n % Pad.REPEAT == 0:
+						fire = true
+			if fire:
+				if left:
+					_who = maxi(_who - 1, 0)
+				else:
+					Game.play_sound(Game.SFX_UI_SELECT)
+					_who = mini(_who + 1, _members.size() - 1)
+		else:
+			_arrow_hold = -1.0
+
+
+## 指令图标悬停 (0x47e883): 键盘模式 [0xafdc4c] 或全屏子页时不看鼠标
+func _calc_hover(m: Vector2) -> void:
 	_hover = -1
+	if Game.kb_mode:
+		return
 	for k in (0 if _sub and _sub.has_method("own_bg") else 7):
 		if Rect2(_cmd_pos(k), tex(CMD_N % k).get_size() if tex(CMD_N % k) else Vector2(80, 80)).has_point(m):
 			_hover = k
-	_c.queue_redraw()
+
+
+## 主菜单各页的键盘操作置键盘模式 [0xafdc4c] (原版各页按下列键时置 1):
+##   主画面 0x47eda0 / 0x47ee30 / 0x47ee8a: ← → (含手柄); 物品 0x487930..0x487a78 / 装备 0x480516..0x4805fe / 奇术 0x482912..0x4829d7: ↑ ↓ ← →;
+##   记载 0x4844fd..0x484b92: ↑ ↓, 0x484996 / 0x484d48: 取消; 机关 0x48b1ed..0x48bb0c: ↑ ↓ ← →、确认、取消; 系统 0x48a51e: 不置
+func _kb_key(code: int) -> void:
+	var arrows := [KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT]
+	var ok := [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]
+	var cancel := [KEY_ESCAPE, KEY_CTRL]
+	var hit := false
+	match page:
+		"status":
+			hit = code in [KEY_LEFT, KEY_RIGHT]
+		"item", "equip", "qishu":
+			hit = code in arrows
+		"jizai":
+			hit = code in [KEY_UP, KEY_DOWN] or code in cancel
+		"jiguan":
+			hit = code in arrows or code in ok or code in cancel
+	if hit:
+		Game.kb_mode = true
 
 
 func _slide(k: float) -> float:
@@ -287,6 +429,11 @@ func _draw_panel(m: int, o: Vector2) -> void:
 
 func _unhandled_input(e: InputEvent) -> void:
 	get_viewport().set_input_as_handled()
+	if e is InputEventMouseButton and e.pressed and e.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT] and Game.kb_mode:
+		Game.kb_mode = false   # 0x47e7ff: 按下左 / 右键当帧就清, 悬停和点击照常处理
+		_calc_hover(mouse())
+		if _sub and _sub.has_method("mouse") and not _sub.has_method("own_bg"):
+			_sub.mouse(mouse(), false)
 	if e is InputEventMouseButton and e.pressed:
 		if e.button_index == MOUSE_BUTTON_RIGHT:
 			if _sub and _sub.has_method("own_bg"):
@@ -299,7 +446,7 @@ func _unhandled_input(e: InputEvent) -> void:
 				_sub.wheel(up)
 			elif page == "equip" and _choose:
 				_key_equip(KEY_UP if up else KEY_DOWN)
-			elif page == "item" and _target < 0:
+			elif page == "item" and _target < 0 and _ipop < 0 and _idisc.is_empty():
 				_key_items(KEY_UP if up else KEY_DOWN)
 			return
 			_back()
@@ -329,6 +476,7 @@ func _unhandled_input(e: InputEvent) -> void:
 		return
 	if not (e is InputEventKey and e.pressed):
 		return
+	_kb_key(e.keycode)
 	if e.keycode in [KEY_ESCAPE, KEY_CTRL]:   # 取消 = ESC / 左右 Ctrl (内部键码 0x1b / 0x82 / 0x83, 各画面都按这一组判断, 例 0x48045c)
 		if _sub and _sub.key(KEY_ESCAPE):
 			return
@@ -361,6 +509,7 @@ func _open_page(k: int) -> void:
 	if not _cmd_enabled(k):
 		Game.play_sound(Game.SFX_UI_ERROR)
 		return
+	_clear_subpage()
 	Game.play_sound(Game.SFX_UI_OK)
 	_sel = k
 	_cmd_cur = k
@@ -368,14 +517,19 @@ func _open_page(k: int) -> void:
 		0:
 			page = "item"
 			_tab = 0
+			_itip = 0
 			_isel = 0
 			_itop = 0
 			_target = -1
+			_ipop = -1
+			_idisc = {}
+			_ibounce = 0.0
 		1:
 			page = "equip"
 			_who = 0
 			_slot = 0
 			_choose = false
+			_equip_sort()
 		6:
 			page = "system"
 			_ssel = 0
@@ -397,21 +551,34 @@ func _open_page(k: int) -> void:
 			_say("%s：暂未开放" % CMD_NAMES[k])
 
 
+func _clear_subpage() -> void:
+	if _sub and _sub.has_method("free_fx"):
+		_sub.free_fx()
+	_sub = null
+
+
 func _back() -> void:
-	Game.play_sound(514 if page == "system" else Game.SFX_UI_CANCEL)   # 系统页取消 0x202
-	if page == "item" and _target >= 0:
+	Game.play_sound(514 if page in ["system", "item"] else Game.SFX_UI_CANCEL)   # 系统页 / 物品页取消 0x202 (0x488561)
+	# 物品页取消 (0x48856c): 子状态 3 → 0 并关掉固定框 (0x465625); 2 (选人) → 1 (回到「使用 / 丟棄」); 1 → 0; 0 → 离开分页
+	if page == "item" and not _idisc.is_empty():
+		_idisc = {}
+		Game.cancel_lock = 0
+		_ipop = -1
+	elif page == "item" and _target >= 0:
 		_target = -1
+		_ipop = 0
+	elif page == "item" and _ipop >= 0:
+		_ipop = -1
 	elif page == "equip" and _choose:
 		_choose = false
+		_equip_sort()   # 0x480814: 可换装备清单取消 → 0x4802d4
 	elif page == "system" and _sys_quit:
 		return   # 离开确认框不能用取消键关 (0x4658cb(1))
 	elif page == "system" and _sys_set:
 		_sys_set = false   # 设定面板: Esc / 右键回到页签
 	elif page != "status":
 		page = "status"
-		if _sub and _sub.has_method("free_fx"):
-			_sub.free_fx()
-		_sub = null
+		_clear_subpage()
 	else:
 		_close()
 
@@ -422,25 +589,25 @@ func _close() -> void:
 	queue_free()
 
 
-func _say(s: String) -> void:
+func _say(s: String, secs := 1.6) -> void:
 	_msg = s
-	_msg_t = 1.6
+	_msg_t = secs
 
 
 # ---------------- 物品 ----------------
 
+## 清单按背包链表顺序 (表头在前: 新放进来 / 刚用过的在前; 整理、读档、开装备页时按编号排), 不再自己排序
 func _item_list() -> Array:
-	var subs: Array = ITEM_TABS[_tab][2]
-	var out: Array = []
-	for it in State.items:
-		if int(State.items[it]) <= 0:
-			continue
-		var r := Battle.obj(int(it))
-		if subs.size() and int(r.get("sub", 0)) not in subs:
-			continue
-		out.append(int(it))
-	out.sort()
-	return out
+	return Bag.list(ITEM_TABS[_tab][2], _tab == 0)
+
+
+## 物品页扣 1 个 (0x489b0d / 0x489bd8): 在新品页签使用 / 丢弃时先扣「新得到的数量」([0x9f253c] = 1, 0x4625a3)
+func _consume(iid: int) -> void:
+	if State.is_swd4():
+		State.give_item(iid, -1)
+		return
+	Bag.take(iid, 1, _tab == 0)
+	State.inventory_changed.emit()
 
 
 ## 物品页 (0x488747(x,y), 清单原点 (240,73)): 表头「名称」(+25,+6)「数量」(+250,+6) 12px;
@@ -488,9 +655,13 @@ static func wrap_note(s: String, width := 540.0, size := 16, max_lines := 3) -> 
 
 func _draw_items() -> void:
 	var o := Vector2(lerpf(640, 240, _slide(0)), 73)
-	for k in ITEM_TABS.size():
-		var p := Vector2(244 + 32 * k, 38)
-		_img((CAT_SEL if k == _tab else CAT) % int(ITEM_TABS[k][0]), p)
+	if _target < 0:   # 0x488f64: 选人 (子状态 2) 时这里画的是别的 (0x488706)
+		_ibounce += get_process_delta_time() * 35.0
+		for k in ITEM_TABS.size():
+			if k != _tab:
+				_img(CAT % int(ITEM_TABS[k][0]), ITEM_TAB_ORG + Vector2(35 * k, 0))
+		_img(CAT_SEL % int(ITEM_TABS[_tab][0]), Vector2(ITEM_TAB_ORG.x + 35 * _tab, UiAct.bounce(8, int(_ibounce))))
+		_text(str(ITEM_TABS[_itip][1]), Vector2(60, 565), 20, Color8(89, 63, 32))   # 0x46dfe4(9 + [0xc7013c], 60, 565), 调色板 14
 	_img(ITEM_UI % 0, o)
 	_text("名称", o + Vector2(25, 6), 12)
 	_text("数量", o + Vector2(250, 6), 12)
@@ -504,7 +675,7 @@ func _draw_items() -> void:
 			_c.draw_rect(Rect2(o.x, o.y + 18 + 25 * i, 280, 32), Color(1, 1, 1, 0x32 / 255.0))
 		var col := TEXT_COL if _usable(int(list[k])) else DARK_COL
 		_text(str(r.get("name", list[k])), o + Vector2(19, 26 + 25 * i), 16, col)   # 0x4889dd: 16px 字 0xa7a6d0
-		_text("%2d" % int(State.items[list[k]]), o + Vector2(249, 26 + 25 * i), 16, col)
+		_text("%2d" % Bag.shown(int(list[k]), _tab == 0), o + Vector2(249, 26 + 25 * i), 16, col)
 	var b := Vector2(62, lerpf(600, 478, _slide(0)))
 	_img(ITEM_UI % 1, b)
 	if _isel < list.size():
@@ -513,9 +684,49 @@ func _draw_items() -> void:
 		var icon := str(r2.get("icon", ""))
 		if icon != "" and _target < 0:
 			_img(icon, Vector2(lerpf(-200, 55, _slide(0)), 95))
+	if _ipop >= 0:
+		_draw_item_pop()
 	if _target >= 0:
 		_draw_panel(_members[_target], Vector2(30, 55))
 		_text("◀ 使用对象 ▶", Vector2(60, 40), 16, CREAM, Color(0.1, 0.07, 0.03))
+	if not _idisc.is_empty():
+		Dialog.draw_tip_layout(_c, _idisc, int(_idisc.sel))
+
+
+## 子状态 1 小窗 (0x48977e(360, 150)): 九宫格 ACT 9008 (360,150) 64×64; 「使用」「丟棄」在 (370, 158 + 26i),
+## 颜色 调色板 7 [0xa84c6e], 「使用」在不能用 ([0xc72604] = 0) 时 调色板 14 [0xa84c7c]; 选中条 (360, 150 + 26·sel, 64, 30) 白 alpha 0x64 (0x46de7a)
+const ITEM_POP := Vector2(0x168, 0x96)
+
+
+func _draw_item_pop() -> void:
+	Dialog.draw_nine(_c, tex(Dialog.SKIN), Rect2(ITEM_POP, Vector2(64, 64)))
+	var pal7 := Color8(204, 196, 178)
+	for i in 2:
+		var col := pal7 if i == 1 or _c72604() else DARK_COL
+		_text(["使用", "丢弃"][i], ITEM_POP + Vector2(10, 8 + 26 * i), 16, col)
+	_c.draw_rect(Rect2(ITEM_POP + Vector2(0, 26 * _ipop), Vector2(64, 30)), Color(1, 1, 1, 0x64 / 255.0))
+
+
+## [0xc72604] (0x488af9): 「使用」可不可以按 —— 子类 202 / 203 且可用场合 (+0xea) 1 或 2 且有队员; 或 子类 209 的玉蝉 5526–5533 且旗标 1037
+func _c72604() -> bool:
+	var list := _item_list()
+	if _isel >= list.size():
+		return false
+	var id := int(list[_isel])
+	var r := Battle.obj(id)
+	var sub := int(r.get("sub", 0))
+	if sub in [202, 203] and int(r.get("field_use", 0)) in [1, 2] and _members.size() > 0:
+		return true
+	return sub == 209 and id >= 5526 and id <= 5533 and State.test_flag(1037)
+
+
+func _ipop_at(m: Vector2) -> int:
+	if m.x < 0x168 or m.x >= 0x1a8:
+		return -1
+	for i in 2:   # 0x487bae: y ∈ [150 + 26i, 176 + 26i)
+		if m.y >= 150 + 26 * i and m.y < 176 + 26 * i:
+			return i
+	return -1
 
 
 ## 地图上能否选对象使用 (0x488af9): 子类 202 恢复 / 203 辅助, 且「可用场合」(背包条目 +0xea = 记录 +0xde = field_use) 为 1 或 2。
@@ -531,6 +742,20 @@ func _usable(id: int) -> bool:
 
 func _key_items(k: int) -> void:
 	var list := _item_list()
+	if not _idisc.is_empty():
+		_key_idisc(k)
+		return
+	if _ipop >= 0:
+		# 子状态 1 (0x4878ba / 0x487936): ↑↓ 在两项之间循环, 每次 0x201; 确认 → 0x48828d
+		if k == KEY_UP:
+			_ipop = 1 if _ipop == 0 else 0
+			Game.play_sound(0x201)
+		elif k == KEY_DOWN:
+			_ipop = 0 if _ipop == 1 else 1
+			Game.play_sound(0x201)
+		elif k in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
+			_ipop_confirm()
+		return
 	if _target >= 0:
 		if k in [KEY_LEFT, KEY_UP]:
 			_target = (_target + _members.size() - 1) % _members.size()
@@ -546,10 +771,14 @@ func _key_items(k: int) -> void:
 		_isel = maxi(_isel - 1, 0)
 		Game.play_sound(Game.SFX_UI_SELECT)
 	elif k == KEY_RIGHT or k == KEY_LEFT:
-		_tab = (_tab + (1 if k == KEY_RIGHT else ITEM_TABS.size() - 1)) % ITEM_TABS.size()
+		_set_item_tab((_tab + (1 if k == KEY_RIGHT else ITEM_TABS.size() - 1)) % ITEM_TABS.size())   # 0x4879df / 0x487a40: 0..10 循环
+	elif k in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE] and _tab == ITEM_SORT_TAB:
+		# 0x487e6e: 整理页按确认 → 0x20c、0x489b97 (新品并入 + 按编号排序; 我们的清单本来就按编号排)、「整理完畢!!」(0x466f7d(320,200), 0.8 秒)
+		Game.play_sound(0x20c)
+		Bag.tidy()
 		_isel = 0
 		_itop = 0
-		Game.play_sound(Game.SFX_UI_PAGE)
+		_say("整理完毕!!", 0.8)
 	elif k in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE] and _isel < list.size():
 		var iid := int(list[_isel])
 		if iid >= 5526 and iid <= 5533:
@@ -590,30 +819,188 @@ func _key_items(k: int) -> void:
 		else:
 			Game.play_sound(Game.SFX_UI_ERROR)
 			_say("现在无法使用")
+			return
+		# 0x488413: 0x1fe, 开「使用 / 丟棄」小窗 (子状态 1), 鼠标移到 (400, 165)
+		Game.play_sound(0x1fe)
+		var rec := Battle.obj(iid)
+		if int(rec.get("sub", 0)) == 209 and int(rec.get("atk_id", 0)) > 0:
+			# 0x48846d: 劇情 (0xd1) 且记录 +0x64 (ObjDATA 键 0x3ED, 导出成 atk_id) > 0 → 关菜单 (0x47e45a(0x40000000)),
+			# 以队长为发起者启动这个事件 (0x405c21), 不开小窗、不扣。原版数据里 65 件剧情物品这一项全是 0, 实际只有 mod 物品会走到
+			pending_event = int(rec.atk_id)
+			closed.emit()
+			queue_free()
+			return
+		_ipop = 0
+		Game.warp_mouse(Vector2(0x190, 0xa5))
 	_itop = clampi(_itop, _isel - ITEM_ROWS + 1, _isel)
 
 
-func _click_items(m: Vector2) -> void:
-	for k in ITEM_TABS.size():
-		if Rect2(244 + 32 * k, 38, 30, 30).has_point(m):
-			_tab = k
-			_isel = 0
-			_itop = 0
-			Game.play_sound(Game.SFX_UI_PAGE)
+## 子状态 1 确认 (0x48828d)
+func _ipop_confirm() -> void:
+	var list := _item_list()
+	if _isel >= list.size():
+		_ipop = -1
+		return
+	var iid := int(list[_isel])
+	if _ipop == 1:
+		# 丟棄: 子类 209 (劇情) → 0x20e「此物品無法丟棄!!」; 否则 0x1fe、子状态 3 固定框 0x465467(180,150,320,64)、鼠标移到 (386,180)
+		if int(Battle.obj(iid).get("sub", 0)) == 209:
+			Game.play_sound(Game.SFX_UI_ERROR)
+			_say("此物品无法丢弃!!", 1.0)
 			return
-	var o := Vector2(240, 73)
+		Game.play_sound(0x1fe)
+		Game.cancel_lock = 1   # 0x4658cb(1): 取消键关不掉
+		var L := Dialog.tip_layout("确定要丢弃吗? %B放弃./%B确定.%Q", Vector2(320, 200))
+		var box := Rect2(180, 150, 320, 64)
+		var d: Vector2 = box.position + Vector2(24, 24) - L.box.position - Vector2(20, 16)
+		L.box = box
+		L.buttons = L.buttons.map(func(r): return Rect2(r.position + d, r.size))
+		L.hits = L.hits.map(func(r): return Rect2(r.position + d, r.size))
+		for g in L.glyphs:
+			g[1] += d
+		L.sel = 0
+		_idisc = L
+		Game.warp_mouse(Vector2(0x182, 0xb4))
+		return
+	# 使用 (0x48831b): [0xc72604] = 0 →「這個物品不能使用!!」(0x466f7d(320,240), 1 秒), 小窗不关
+	if not _c72604():
+		_say("这个物品不能使用!!", 1.0)
+		Game.play_sound(Game.SFX_UI_ERROR)
+		return
+	Game.play_sound(0x201)
+	_ipop = -1
+	_use_selected(iid)
+
+
+## 子状态 3「確定要丟棄嗎?」(选项输入 0x465656: 方向不循环、每次 0x201; 鼠标悬停按钮 (非键盘模式) 改选中, 点按钮 = 确认)
+func _key_idisc(k: int) -> void:
+	if k in [KEY_LEFT, KEY_UP]:
+		_idisc.sel = 0
+		Game.play_sound(0x201)
+	elif k in [KEY_RIGHT, KEY_DOWN]:
+		_idisc.sel = 1
+		Game.play_sound(0x201)
+	elif k in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
+		_idisc_pick(int(_idisc.sel))
+
+
+## 0x488228: 回答 1 (確定) → 0x20d + 0x489bad 丟一个; 否则 0x1ff。都回到子状态 0
+func _idisc_pick(k: int) -> void:
+	_idisc = {}
+	k = Game.take_answer(k)
+	Game.cancel_lock = 0
+	_ipop = -1
+	if k != 1:
+		Game.play_sound(Game.SFX_UI_CANCEL)
+		return
+	Game.play_sound(0x20d)
+	var list := _item_list()
+	if _isel >= list.size():
+		return
+	var iid := int(list[_isel])
+	# 0x489bad: 劇情 (209)、青铜古剑 4101、轩辕剑 4115 → 0x20e「此物品無法丟棄!!」; 否则扣 1 个, 光标超出就退到最后一行
+	if int(Battle.obj(iid).get("sub", 0)) == 209 or iid in [4101, 4115]:
+		Game.play_sound(Game.SFX_UI_ERROR)
+		_say("此物品无法丢弃!!", 1.0)
+		return
+	_consume(iid)
+	var n := _item_list().size()
+	if n > 0 and _isel >= n:
+		_isel = n - 1
+	_itop = clampi(_itop, maxi(_isel - ITEM_ROWS + 1, 0), _isel)
+
+
+## 换页签 (0x487dd0: [0xc7013c] = 新页签、重数件数、顶行 0、光标行超出件数就回 0、0x201)
+func _set_item_tab(k: int) -> void:
+	var row := _isel - _itop
+	_tab = k
+	_itip = k
+	_itop = 0
+	_isel = row if row < _item_list().size() else 0
+	Game.play_sound(0x201)
+
+
+## 「使用」之后 (0x488350 之后): 神秘果 / 土地神符 / 诱敌女娃 / 玉蝉 直接用 (0x48982f), 其余进选人 (子状态 2)
+func _use_selected(iid: int) -> void:
+	if iid >= 5526 and iid <= 5533:
+		# 玉蝉 (0x4883c3 / 0x48982f, 逆向确认): 旗标 1037 (事件 516 设) 成立才能用, 不选人;
+		# 启动事件 = 道具号 − 5001 (525–532), 不查地图和位置 (位置判断在脚本里); 菜单不扣, 由脚本 take_item 扣
+		if State.test_flag(1037):
+			_use_event_item(iid - 5001, iid, false)
+		else:
+			Game.play_sound(Game.SFX_UI_ERROR)
+			_say("这个物品不能使用!!")
+	elif iid == 3902:
+		# 土地神符: 当前地图在 MAPS.DAT 第 17 段表里 (maps.json talisman_event) 才能用, 启动那条事件, 菜单扣 1 个
+		var tev: Variant = field.map_info.get("talisman_event") if field else null
+		if tev != null:
+			_use_event_item(int(tev), iid, true)
+		else:
+			Game.play_sound(Game.SFX_UI_ERROR)
+			_say("现在无法使用!!")
+	elif iid == 3901:
+		# 诱敌女娃 (0x48997e, 逆向确认): 0x404f17(主角, 步数, 强制=1) 跳过步数分段和机率, 只要地图能遇敌且主角在遇敌区里就挑一个战场;
+		# 成功: 音效 0x21d、扣 1 个、关菜单开战 (0x43fb05); 失败: 音效 0x20e +「现在无法使用!!」(0x4e3220), 不扣 (用户反馈: 以前没效果)
+		var bf: int = field.lure_battle() if field else 0
+		if bf > 0:
+			pending_battle = bf
+			_use_event_item(-1, iid, true)
+		else:
+			Game.play_sound(Game.SFX_UI_ERROR)
+			_say("现在无法使用!!")
+	elif iid == 3801:
+		_use_mystery_fruit()
+	else:
+		_target = 0   # 子状态 2: 选人 (0x4883f0)
+
+
+func _item_tab_at(m: Vector2) -> int:
+	if m.y < ITEM_TAB_ORG.y or m.y >= ITEM_TAB_ORG.y + 0x20:
+		return -1
+	for k in ITEM_TABS.size():
+		var x0 := ITEM_TAB_ORG.x + 0x23 * k
+		if m.x >= x0 and m.x < x0 + 0x1a:
+			return k
+	return -1
+
+
+func _click_items(m: Vector2) -> void:
+	if not _idisc.is_empty():
+		for k in (_idisc.hits as Array).size():
+			if (_idisc.hits[k] as Rect2).has_point(m):
+				_idisc.sel = k
+				_idisc_pick(k)
+				return
+		return
+	if _ipop >= 0:
+		# 0x487bed: 悬停那一项就是选中项, 同一帧左键 → 确认
+		var pi := _ipop_at(m)
+		if pi >= 0:
+			if pi != _ipop:
+				Game.play_sound(0x201)
+			_ipop = pi
+			_ipop_confirm()
+		return
+	if _target < 0:
+		var tk := _item_tab_at(m)
+		if tk >= 0:
+			# 0x487ad7: 点页签 → 换页签; 已经在整理页再点整理 = 确认 (整理)
+			if _tab == ITEM_SORT_TAB and tk == ITEM_SORT_TAB:
+				_key_items(KEY_ENTER)
+				return
+			_set_item_tab(tk)
+			return
 	var list := _item_list()
 	if _target >= 0:
 		_use_item(int(list[_isel]), _members[_target])
 		return
-	if Rect2(o.x, o.y + 22, 290, 25 * ITEM_ROWS).has_point(m):
-		var k2 := _itop + int((m.y - o.y - 22) / 25)
-		if k2 < list.size():
-			if k2 == _isel:
-				_key_items(KEY_ENTER)
-			else:
-				_isel = k2
-				Game.play_sound(Game.SFX_UI_SELECT)
+	# 0x487b5c: 悬停那一行就是光标行, 同一帧左键刚按下 → 确认 (同确认键)。键盘模式下按左键当帧先清掉 (0x47e7ff), 这里照样生效
+	var i := _item_row_at(m)
+	if i >= 0 and _itop + i < list.size():
+		if _isel != _itop + i:
+			Game.play_sound(Game.SFX_UI_SELECT)
+			_isel = _itop + i
+		_key_items(KEY_ENTER)
 
 
 ## 道具启动事件 (0x48982f → 0x405c21): 先关菜单 (0x47e45a), 事件发起者 = 队长, 播 0x21d, 需要时扣 1 个;
@@ -626,7 +1013,7 @@ func _use_event_item(ev: int, iid: int, consume: bool) -> void:
 	pending_event = ev
 	Game.play_sound(0x21d)
 	if consume:
-		State.give_item(iid, -1)
+		_consume(iid)
 	closed.emit()
 	queue_free()
 
@@ -668,7 +1055,7 @@ func _use_item(id: int, m: int) -> void:
 		Game.play_sound(Game.SFX_UI_ERROR)
 		_say("等级已到上限!!" if id == 3803 else "目前不需要恢复!!")  # 0x489abb: 3803 用 0x4e65ac
 		return
-	State.give_item(id, -1)
+	_consume(id)
 	Game.play_sound(0x21d)
 	_say("%s使用了【%s】" % [MEMBER_NAMES.get(m, ""), r.get("name", "")])
 	if int(State.items.get(id, 0)) <= 0:
@@ -826,21 +1213,14 @@ func _draw_equip() -> void:
 	_draw_artifact_exp(m, p)
 	var nxt := cur
 	var eq := _equip_of(m)
-	if _choose:
-		var c: Array = _candidates(m, _slot)
-		var old := int(eq[_slot])
-		eq[_slot] = int(c[_csel])
-		nxt = State.member_stats(m)
-		eq[_slot] = old
 	var stats := [["攻击:", "atk", 35, 310], ["防御:", "def", 35, 332], ["速度:", "spd", 35, 354],
 		["仙攻:", "matk", 160, 310], ["仙防:", "mdef", 160, 332]]
 	for st in stats:
 		var at := p + Vector2(float(st[2]), float(st[3]))
 		_text(str(st[0]), at, 14, DARK_COL)
 		_text("      %-4d" % int(cur[st[1]]), at + Vector2(0, 1), 14)
-		if _choose and int(nxt[st[1]]) != int(cur[st[1]]):
-			var up: bool = int(nxt[st[1]]) > int(cur[st[1]])
-			_text("→%d" % int(nxt[st[1]]), at + Vector2(84, 1), 14, Color8(40, 120, 40) if up else GREY_COL)
+	if _choose:
+		_draw_equip_preview(m, p)
 	# 装备栏
 	var s2 := Vector2(lerpf(640, 360, _slide(0)), 70)
 	_img(EQUIP_UI % 3, s2)
@@ -875,6 +1255,48 @@ func _draw_equip() -> void:
 
 
 const EQ_ROWS := 6
+const PREVIEW_STATS := ["atk", "def", "spd", "matk", "mdef"]
+const PREVIEW_UP := Color8(44, 141, 245)    # 调色板 17 [0xa84c82] (静态表 0x4e4818 第 17 项, 0x473968 转 RGB565)
+const PREVIEW_DOWN := Color8(229, 69, 16)   # 调色板 16 [0xa84c80]
+
+
+## 换装备预览 (0x48202d, 只在可换装备清单 [0xc70dc0] = 2 时由 0x48092c 调用, 不分栏位): 候选和这一栏现有装备编号相同 (记录 +0x60) 整个不画;
+## 否则 新值 = 队员现值 − 现有装备 + 候选 (攻 / 防 / 速 / 仙攻 / 仙防 五项), 返回有变化的项 {键: [现值, 新值]}
+func _equip_preview(m: int, slot: int, id: int) -> Dictionary:
+	var eq := _equip_of(m)
+	var old := int(eq[slot])
+	if old == id:
+		return {}
+	var cur := State.member_stats(m)
+	eq[slot] = id
+	var nxt := State.member_stats(m)
+	eq[slot] = old
+	var out := {}
+	for k in PREVIEW_STATS:
+		if int(nxt[k]) != int(cur[k]):
+			out[k] = [int(cur[k]), int(nxt[k])]
+	return out
+
+
+## 画法 (0x48202d(队员, 面板 x + 0x5f, 面板 y + 0x136)): 攻 / 防 / 速 在 (x, y + 22k), 仙攻 / 仙防 在 (x + 0x7d, y + 22k);
+## 升: 色 17、箭头 ACT 9068 动作 0; 降: 色 16、动作 1。字「  %4d」(新值) 同色画在 (x+4, y+1) 和 (x+5, y+1), 箭头 0x46ab27 画在 (x−4, y−9)
+func _draw_equip_preview(m: int, p: Vector2) -> void:
+	var c: Array = _candidates(m, _slot)
+	if _csel >= c.size():
+		return
+	var pv := _equip_preview(m, _slot, int(c[_csel]))
+	var o := p + Vector2(0x5f, 0x136)
+	for i in PREVIEW_STATS.size():
+		var k: String = PREVIEW_STATS[i]
+		if not pv.has(k):
+			continue
+		var at := o + (Vector2(0, 22 * i) if i < 3 else Vector2(0x7d, 22 * (i - 3)))
+		var up: bool = int(pv[k][1]) > int(pv[k][0])
+		var col := PREVIEW_UP if up else PREVIEW_DOWN
+		var s := "  %4d" % int(pv[k][1])
+		_text(s, at + Vector2(4, 1), 14, col, Color(0, 0, 0, 0))
+		_text(s, at + Vector2(5, 1), 14, col, Color(0, 0, 0, 0))
+		UiAct.draw(_c, 9068, 0 if up else 1, 0, at + Vector2(-4, -9))
 
 
 ## 法宝修练 (画在立绘面板上): 装备栏光标在法宝栏 (第 5 / 6 栏) 且装着可修练法宝 (0x480c72), 或换装备时选中的是法宝 (0x4811a7);
@@ -924,36 +1346,42 @@ func _key_equip(k: int) -> void:
 		_slot = (_slot + 5) % 6
 		Game.play_sound(Game.SFX_UI_SELECT)
 	elif k in [KEY_LEFT, KEY_RIGHT]:
-		_who = (_who + (1 if k == KEY_RIGHT else _members.size() - 1)) % _members.size()
-		Game.play_sound(Game.SFX_UI_PAGE)
+		# 0x4804d9 / 0x48051c: ← → 播 0x201, 队员 −1 / +1 到头为止 (不循环; 以前循环、播翻页音效)
+		_who = clampi(_who + (1 if k == KEY_RIGHT else -1), 0, _members.size() - 1)
+		Game.play_sound(Game.SFX_UI_SELECT)
 	elif k in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
 		_choose = true
 		_csel = 0
 		_ctop = 0
-		Game.play_sound(Game.SFX_UI_OK)
+		Game.play_sound(0x1fe)   # 0x480743: 进可换装备播 0x1fe (以前播 0x200)
+		_equip_sort()
 
 
+## 装备页左键 (悬停见 _page_hover): 悬停的行就是光标行, 同一帧左键刚按下 → 确认 (状态 2 换装 0x4803c8、状态 1 进可换装备 0x4806f8);
+## 立绘面板的左右箭头是按住连发, 在 _page_hover 里处理
 func _click_equip(m: Vector2) -> void:
-	var s := Vector2(360, 70)
 	if _choose:
-		var l := Vector2(355, 272)
-		if Rect2(l.x + 2, l.y + 40, 200, 25 * EQ_ROWS).has_point(m):
-			var i := _ctop + int((m.y - l.y - 40) / 25)
-			var c: Array = _candidates(_members[_who], _slot)
-			if i < c.size():
-				if i == _csel:
-					_key_equip(KEY_ENTER)
-				else:
-					_csel = i
-			return
-	if Rect2(s.x + 40, s.y + 50, 170, 46 * 6).has_point(m):
-		_slot = clampi(int((m.y - s.y - 50) / 46), 0, 5)
-		_choose = true
-		_csel = 0
-		_ctop = 0
-		Game.play_sound(Game.SFX_UI_OK)
-	elif Rect2(62, 70, 288, 50).has_point(m):
-		_key_equip(KEY_RIGHT)
+		var i := _eq_list_at(m)
+		var c: Array = _candidates(_members[_who], _slot)
+		if i >= 0 and i < c.size() and _ctop + i < c.size():
+			if _csel != _ctop + i:
+				Game.play_sound(Game.SFX_UI_SELECT)
+				_csel = _ctop + i
+			_key_equip(KEY_ENTER)
+		return
+	var k := _eq_slot_at(m)
+	if k >= 0:
+		if _slot != k:
+			Game.play_sound(Game.SFX_UI_SELECT)
+			_slot = k
+		_key_equip(KEY_ENTER)
+
+
+## 装备页的工作表 0xc70600 接回背包并按编号排序 (0x4825b5): 开装备页 (0x47e985 → 0x4802d4)、进可换装备清单 (0x480773)、
+## 清单取消 (0x480814 → 0x4802d4)。卸下的旧装备先进工作表 (0x482503 类型 1 = 新得到), 所以回背包后在新品页
+func _equip_sort() -> void:
+	if not State.is_swd4():
+		Bag.sort()
 
 
 ## 换装备 (0x461bd8 / 0x461da9): 旧装备回背包, 新装备从背包取出
@@ -1005,7 +1433,7 @@ func _draw_system() -> void:
 		if i != _ssel:
 			_img(SYS_TAB % (i + 4), Vector2(450 + 35 * i, 6))
 	_img(SYS_TAB % (_ssel + 8), Vector2(450 + 35 * _ssel, y))
-	var hv := _sys_tab_at(mouse())
+	var hv := -1 if Game.kb_mode else _sys_tab_at(mouse())   # 0x48a55a: 键盘模式时不看鼠标
 	_text(SYS_TIPS[hv if hv >= 0 else _ssel], Vector2(60, 565), 20, Color8(89, 63, 32))
 	if _sys_set:
 		_draw_settings()
@@ -1126,6 +1554,8 @@ func _key_system(k: int) -> void:
 		_key_settings(k)
 		return
 	if _sys_quit:
+		if k in [KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
+			Game.kb_mode = true   # 选项输入 0x465656: 方向 / 确认置键盘模式
 		if k in [KEY_LEFT, KEY_UP]:   # 0x465656: 不循环, 到头也播 0x201
 			_sys_qsel = 0
 			Game.play_sound(0x201)

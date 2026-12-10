@@ -1,0 +1,15 @@
+{
+  "1": {
+    "base": 2,
+    "enemies": [
+      {
+        "at": 0,
+        "monster": "@monster:1"
+      },
+      {
+        "at": 1,
+        "monster": "@monster:1"
+      }
+    ]
+  }
+}

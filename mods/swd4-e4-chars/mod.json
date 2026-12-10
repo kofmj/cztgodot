@@ -1,0 +1,8 @@
+{
+  "id": "kp.swd4-e4-chars",
+  "name": "改队员（黑龙测试）",
+  "version": "0.1.0",
+  "author": "kp",
+  "target": "swd4",
+  "description": "黑龙 E4 / E5 测试：改水镜名字和初始属性、成长、开局金钱 / 物品 / 在队、新技能和改原版技能。"
+}

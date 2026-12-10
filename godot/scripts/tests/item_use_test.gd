@@ -89,6 +89,7 @@ func _run() -> void:
 	_use(3803, 3)
 	_check(int(d3.lv) == 99 and State.item_count(3803) == 1, "雪肌冰鲍: 99 级不扣 (剩 %d)" % State.item_count(3803))
 	_equip_scroll()
+	_bag()
 	print("IU %s" % ("PASS" if fails.is_empty() else "FAIL " + str(fails)))
 	get_tree().quit()
 
@@ -134,3 +135,82 @@ func _equip_scroll() -> void:
 	menu._choose = false
 	for k in weps:
 		State.items.erase(k)
+
+
+## 背包两个数量 + 链表顺序 (Bag; 0x461f55 加 / 0x46245a 扣 / 0x4623ca 排序 / 0x489b97 整理 / 读档 0x475632 + 0x47565c)
+func _bag() -> void:
+	var keep_items := State.items.duplicate()
+	var keep_new := State.item_new.duplicate()
+	var keep_order := State.item_order.duplicate()
+	State.items = {}
+	State.item_new = {}
+	State.item_order = []
+	State.give_item(3002, 2)
+	State.give_item(3001, 1)
+	State.give_item(4002, 1)
+	_check(Bag.order() == [4002, 3001, 3002], "放进来的插到表头 (%s)" % str(Bag.order()))
+	_check(Bag.new_n(3001) == 1 and Bag.normal(3001) == 0, "放进背包都是「新得到」(类型 1)")
+	State.give_item(3002, 3)
+	_check(Bag.order() == [4002, 3001, 3002] and Bag.new_n(3002) == 5, "已有的加到 +8, 不移位置")
+	Bag.tidy()
+	_check(Bag.order() == [3001, 3002, 4002] and State.item_new.is_empty() and Bag.normal(3002) == 5, "整理: 并进普通数量 + 按编号排")
+	State.give_item(3002, 2)
+	State.give_item(3002, -3)
+	_check(Bag.normal(3002) == 2 and Bag.new_n(3002) == 2 and Bag.order()[0] == 3002, "扣先扣普通数量 (5 → 2, 新得到 2 不动), 扣完移到表头")
+	State.give_item(3002, -3)
+	_check(Bag.normal(3002) == 0 and Bag.new_n(3002) == 1, "普通不够再扣新得到的 (剩新得到 1)")
+	State.give_item(3002, 1)
+	Bag.tidy()   # 3002 普通 2
+	State.give_item(3002, 1)
+	menu._open_page(0)
+	menu._tab = 0
+	menu._consume(3002)
+	_check(Bag.new_n(3002) == 0 and Bag.normal(3002) == 2, "新品页使用 / 丢弃先扣新得到的 ([0x9f253c] = 1)")
+	menu._tab = 1
+	State.give_item(3002, 1)
+	menu._consume(3002)
+	_check(Bag.new_n(3002) == 1 and Bag.normal(3002) == 1, "别的页先扣普通数量")
+	Bag.tidy()
+	Bag.take(4002, 0, false, false)
+	State.give_item(3001, 1)
+	Bag.tidy()
+	var before: Array = Bag.order().duplicate()
+	Bag.take(3002, 1, false, false)
+	_check(Bag.order() == before, "商店卖出 ([0x4e4150] = 0) 不移到表头")
+	Bag.add(3005, 90)
+	Bag.add(3005, 20, 2)
+	_check(Bag.normal(3005) == 20 and Bag.new_n(3005) == 90, "类型 2 加到普通数量")
+	Bag.add(3005, 20, 1)
+	_check(Bag.new_n(3005) == 99 and Bag.normal(3005) == 0, "新得到的 > 99 → 99, 普通数量清 0 (0x461ff4)")
+	State.items.erase(3005)
+	# 存读档: 两个数量都存; 读档后按编号排; 旧存档没有新得到的数量 → 当 0
+	State.give_item(3003, 2)
+	var d: Dictionary = JSON.parse_string(JSON.stringify(State.to_dict()))   # 和真存档一样过一遍 JSON (to_dict 直接引用 State 的字典)
+	State.from_dict(d.duplicate(true))
+	_check(Bag.new_n(3003) == 2 and Bag.order() == [3001, 3002, 3003, 4002], "读档: 新得到的数量还在, 顺序按编号 (%s)" % str(Bag.order()))
+	d.erase("item_new")
+	State.from_dict(d.duplicate(true))
+	_check(Bag.new_n(3003) == 0 and Bag.normal(3003) == 2, "旧存档没有 item_new → 全算普通数量")
+	# 装备页: 开页 / 进可换装备清单时接回工作表并排序 (0x4825b5)
+	State.give_item(3004, 1)
+	_check(Bag.order()[0] == 3004, "新放进来的在表头")
+	menu._open_page(1)
+	_check(Bag.order() == [3001, 3002, 3003, 3004, 4002], "开装备页按编号排 (0x47e985 → 0x4802d4)")
+	menu._back()
+	menu._back()
+	# 剧情物品记录 +0x64 > 0 (0x48846d): 清单里按确认 → 关菜单、启动那个事件, 不扣、不开小窗 (原版数据没有这种物品, 用糖 5501 临时改记录测)
+	var rec: Dictionary = Battle.db.objs[str(5501)]
+	var keep_atk = rec.get("atk_id", 0)
+	rec["atk_id"] = 2473
+	State.give_item(5501, 1)
+	var mm2 := MainMenu.new()
+	mm2.field = field
+	add_child(mm2)
+	mm2._open_page(0)
+	mm2._isel = mm2._item_list().find(5501)
+	mm2._key_items(KEY_ENTER)
+	_check(mm2.pending_event == 2473 and mm2._ipop < 0 and State.item_count(5501) == 1, "剧情物品带事件号 → 启动事件 %d, 不扣、不开小窗" % mm2.pending_event)
+	rec["atk_id"] = keep_atk
+	State.items = keep_items
+	State.item_new = keep_new
+	State.item_order = keep_order

@@ -1,9 +1,9 @@
 # 轩辕剑外传·苍之涛 同人复刻（Godot）
 
-非官方、非商业的同人复刻项目，用 Godot 4 重新实现《轩辕剑外传·苍之涛》，并提供素材提取工具、创意工坊（Mod）和工坊编辑器。
+非官方、非商业的同人复刻项目，用 Godot 4 重新实现《轩辕剑外传·苍之涛》，并提供素材提取工具、创意工坊（Mod）和工坊编辑器。同一个程序里还在做《轩辕剑肆·黑龙舞兮云飞扬》（制作中），启动时选择玩哪一部，见 [轩辕剑肆·黑龙舞兮云飞扬](#轩辕剑肆黑龙舞兮云飞扬)。
 
-> **本仓库不含任何原版素材。** 运行前必须自备正版游戏，再用本仓库的工具从中提取素材。
-> 《轩辕剑外传·苍之涛》的全部角色、美术、音乐、剧情等版权归大宇资讯股份有限公司所有。本项目与大宇资讯、软星科技无关。
+> **本仓库不含任何原版素材。** 运行前必须自备正版游戏，再用本仓库的工具从中提取素材；两部游戏各自需要自己的正版。
+> 《轩辕剑外传·苍之涛》《轩辕剑肆·黑龙舞兮云飞扬》的全部角色、美术、音乐、剧情等版权归大宇资讯股份有限公司所有。本项目与大宇资讯、软星科技无关。
 > 请勿公开分发提取出的素材或打好的素材包（`.pck`），也不要用于商业用途。
 
 ## 目录
@@ -12,6 +12,7 @@
 - [仓库结构](#仓库结构)
 - [环境要求](#环境要求)
 - [快速开始](#快速开始)
+- [轩辕剑肆·黑龙舞兮云飞扬](#轩辕剑肆黑龙舞兮云飞扬)
 - [工具用法](#工具用法)
 - [导出素材包（pck）](#导出素材包pck)
 - [Windows 打包](#windows-打包)
@@ -31,7 +32,7 @@
 | Android | **未适配** | 没有导出预设，也没有触屏操作，详见 [Android 打包](#android-打包) |
 | iOS | **未适配** | 同上，详见 [iOS 打包](#ios-打包) |
 
-画面保持原版 4:3 比例。
+画面保持原版 4:3 比例（苍之涛 800×600，黑龙 640×480）。
 
 ## 仓库结构
 
@@ -51,6 +52,7 @@ Makefile  全部命令入口，运行 make help 查看
 | [Godot 4.7.2](https://godotengine.org/) 和同版本导出模板 | 运行、导出 | 必需 |
 | Python 3 | 素材提取，首次运行时自动创建 `.venv` | 必需 |
 | 正版《轩辕剑外传·苍之涛》 | 素材来源（开发时用 v1.04），目录只读，工具不会写入 | 必需 |
+| 正版《轩辕剑肆·黑龙舞兮云飞扬》 | 黑龙的素材来源（开发时用 V1.04c，目录里要有 `SWD4.exe`），同样只读 | 玩黑龙时 |
 | ffmpeg、ffmpeg2theora | 过场视频转码（`make video`） | 需要过场动画时 |
 | [Real-ESRGAN ncnn Vulkan](https://github.com/xinntao/Real-ESRGAN) | 生成 2K / 4K 素材（`make hd` / `make hd4`） | 可选 |
 | Go 1.23+、Wails v2、Node.js | 构建 podtool 和工坊编辑器 | 做 Mod 时 |
@@ -77,12 +79,51 @@ cp godot/local_paths.cfg.example godot/local_paths.cfg
 make all game-data effects video
 
 # 4. 启动游戏
-make start          # 按游戏设置选择画质
+make start          # 先选苍之涛 / 黑龙，再按游戏设置选择画质
 make start HD=1     # 使用高清素材（需先 make hd）
 make start HD=0     # 使用标清素材
 ```
 
 每个提取目标都会检查依赖，只重做比脚本或上游数据旧的部分，可以放心重复运行。
+
+## 轩辕剑肆·黑龙舞兮云飞扬
+
+黑龙和苍之涛是同一个程序：启动后先出现选择画面，选哪一部就整局只跑那一部（要换游戏得重新启动）。还在制作中，可以玩，但不少系统还在逐项对照原版。
+
+**启动选择**
+
+- 发行版：双击 `czt.exe`，在选择画面选游戏；上次选的会记住。
+- 开发机：`make start` 会带上 `--wip-games`，启动时列出全部游戏。
+- 命令行指定：`--game=czt` / `--game=swd4`。直接运行某个场景（`res://scenes/xxx.tscn`）或 `-s` 脚本时，没写 `--game` 一律是苍之涛，测试不会跑到黑龙里去。
+
+**两部游戏的数据完全分开**
+
+| | 苍之涛 | 黑龙 |
+|---|---|---|
+| 提取目录（默认名） | `extracted` | `extracted_swd4` |
+| 存档、认识度、mod 文件夹 | `user://` 根下（`saves/`、`mods/` …） | `user://swd4/` 下 |
+| 设置里记路径的节 | `[paths]` | `[paths_swd4]` |
+| 工坊启用列表的设置节 | `[mods]` | `[mods_swd4]` |
+| 素材包目录 | `packs/` | `packs_swd4/`（目前不发布，见下） |
+
+**发行版：游戏里提取**
+
+选黑龙后，按提示选择黑龙的正版安装目录（有 `SWD4.exe`、`Act`、`Map`、`Model`、`Music`、`Tex`、`Video` 文件夹），游戏调用 `extractor/czt_extract` 提取到程序旁边的 `extracted_swd4/`（不能写时放进用户数据目录）。选错成苍之涛的目录会提示，不会提取。2K / 4K 高清素材在黑龙的设定里生成。
+
+**黑龙的素材不打包发布**：发行版只带苍之涛的 `.pck`，黑龙一律由玩家用自己的正版在游戏里提取。
+
+**开发机：手动提取**
+
+```sh
+make setup                                                     # 只需一次：建 .venv
+.venv/bin/python -I tools/extractor.py --game "/path/to/轩辕剑肆" --out extracted_swd4
+# 中断后重跑同一条命令会从断点继续；做完会写 extracted_swd4/.steps/complete
+
+make hd  OUT=extracted_swd4     # 可选：2K → extracted_swd4_hd/（要 ESRGAN=）
+make hd4 OUT=extracted_swd4     # 可选：4K → extracted_swd4_4k/（先 make hd）
+```
+
+提取器会自己认出是哪一部（看到 `SWD4.exe` 就是黑龙）；提取目录里已经是另一部游戏的素材时会拒绝，请换目录。然后在 `godot/local_paths.cfg` 里填 `[paths_swd4]`（见 `local_paths.cfg.example`），高清目录按 `<提取目录>_hd`、`<提取目录>_4k` 自动找到。
 
 ## 工具用法
 
@@ -263,6 +304,8 @@ Mod 有两种形式（完整的制作步骤、各文件格式和事件指令列�
 - **明文文件夹**：含 `mod.json`，用于开发，通过 `--mod=文件夹` 加载或放进 `user://mods/`。
 - **`.pod` 加密包**：用于发布，放进 `user://mods/` 后在游戏「工坊」里启用。
 
+`mod.json` 的 `target` 决定 Mod 给哪一部游戏用：`"czt"`（不写也是苍之涛）或 `"swd4"`（黑龙）。另一部游戏的 Mod 在工坊里会列出来，但标「无法加载」。黑龙的 Mod 放 `user://swd4/mods/`，工坊入口在黑龙标题 → 系統設定 → 同人設定 → 创意工坊；物品、怪物、战斗、技能、队员、开局按黑龙原版数据格式写，规则见 [hl_mod_skill.md](hl_mod_skill.md)。两部游戏共用同一把主密钥和 podtool。
+
 ### 主密钥
 
 正式发布的游戏和 `.pod` 用的主密钥是公开的：
@@ -314,15 +357,26 @@ make test-minimap    # 小地图
 make test-mod-m1     # 工坊验收，另有 m6、m7、m8、m10、e2、e4
 ```
 
-`make test-mod-m9` 依赖第三方模型，这个模型不随仓库分发，克隆后无法运行。
+黑龙的验收要先提取黑龙素材（`[paths_swd4]` 填好）：
+
+```sh
+make test-swd4-workshop   # 黑龙工坊界面
+make test-swd4-mod-m1     # 黑龙工坊验收，另有 e2、e4、m6、m7、m8、m10、t1、pod
+```
+
+`make test-mod-m9`、`make test-swd4-mod-m9` 依赖第三方模型，这个模型不随仓库分发，克隆后无法运行。
 
 ## 参与者
+
+欢迎提交 PR，提交前请先阅读 [PR 规则说明](CONTRIBUTING.md)：原版流程问题标【修复游戏】，原版没有的功能标【扩展 mod】，只通过 mod 接口实现。
 
 感谢下面这些朋友提交的代码：
 
 | 参与者 | 贡献 |
 |---|---|
 | [yhmjh333](https://github.com/yhmjh333) | 宽屏模式（[PR #1](https://github.com/Jsk0o0/cztgodot/pull/1)，在标题画面「设定」里开启） |
+| [wochangzhou](https://github.com/wochangzhou) | 切换天书页面时清理木甲研发残留特效（[PR #4](https://github.com/Jsk0o0/cztgodot/pull/4)）；移动浮台、乘员与镜头同步更新（[PR #6](https://github.com/Jsk0o0/cztgodot/pull/6)）；NPC 头顶对话框首帧位置（[PR #7](https://github.com/Jsk0o0/cztgodot/pull/7)） |
+| [Pzt0310](https://github.com/Pzt0310) | 跳过已看过的战斗 CG（[PR #12](https://github.com/Jsk0o0/cztgodot/pull/12)） |
 
 ## 许可证
 

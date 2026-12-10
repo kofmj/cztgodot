@@ -1,7 +1,6 @@
 extends Node
 ## 启动声明: 黑底文字, 约 5 秒后 (或按任意键) 进入标题画面
 
-const NEXT := "res://scenes/title.tscn"
 var _leaving := false
 var _box: Control
 
@@ -52,4 +51,4 @@ func _leave() -> void:
 	_leaving = true
 	var tw := create_tween()
 	tw.tween_property(_box, "modulate:a", 0.0, 0.8)
-	tw.tween_callback(func(): get_tree().change_scene_to_file(NEXT))
+	tw.tween_callback(func(): get_tree().change_scene_to_file(Game.after_splash()))

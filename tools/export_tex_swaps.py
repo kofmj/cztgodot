@@ -9,6 +9,10 @@
   表情 (事件 0x78) 用的是同一个结构。
   例: 晋兵甲 / 乙 / 队长 1007–1009 第 4 / 5 格换成 ACT 10801 QQ 0–5 (红 / 青绿 / 另一套配色), 以前一律显示模型自带的红色那套。
 贴图帧取自 faces.json (all_sys.act 10001+ 已解成图片); 引用别的 ACT 文件 (161, 16007) 的两条取不到图片帧, 跳过。
+黑龙 (SWD4.exe, 逆向确认): 同一张表在第 19 段 (0x406ac7 池 +0x4c → [0x52e700]; 第 18 段是文本表), 格式相同;
+  查表 0x408c20 (同 0x40518e: 写 +2/+8/+0xe 三组, +0 置 1), set_act 0x40b5e4 等处调用;
+  绘制 0x496bb2–0x496d0e 同苍之涛 (每组 ACT ≠ 0 取当前帧换材质表第「材质格」格)。
+  黑龙还引用 all_sys 10001 以下的 ACT (9801–9803 怪物贴图), faces.json 没有, 改从 ui/acts.json 取第一帧 (只黑龙)。
 输出: {ACT: [[[第 0 组材质名, 第 1 组材质名, …], 图片相对 extracted 的路径], …]}; 材质名同 ply2gltf (贴图组名或 tex<贴图号>), 该组没有这一格时为 ""
 """
 import json
@@ -17,12 +21,14 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gameid  # noqa: E402
 from mapsdat import MapsDat  # noqa: E402
 from ply import parse  # noqa: E402
 
 
 def table(game):
-    s = MapsDat(game).seg(18)
+    m = MapsDat(game)
+    s = m.seg(19 if m.kind == 'swd4' else 18)
     out = []
     p = 0
     while p + 0x14 <= len(s):
@@ -36,6 +42,9 @@ def table(game):
 
 def main(game, ext, dst):
     faces = json.load(open(os.path.join(ext, 'game', 'faces.json'), encoding='utf-8'))
+    if gameid.detect(game) == 'swd4':
+        for k, v in json.load(open(os.path.join(ext, 'ui', 'acts.json'), encoding='utf-8')).items():
+            faces.setdefault(k, {k2: {'frames': [[f[0], f[1]] for f in e['frames']]} for k2, e in v.items()})
     cache = {}
     out = {}
     skipped = []

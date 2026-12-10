@@ -1,0 +1,8 @@
+{
+  "id": "kp.swd4-t1-tweaks",
+  "name": "操作微调（黑龙测试）",
+  "version": "0.1.0",
+  "author": "kp",
+  "target": "swd4",
+  "description": "黑龙 T1 测试：大地图 Esc 打开主菜单（系统页）、滚轮调镜头俯仰和远近、战斗伤害 / 回复飘字换成数字图 + 墨迹。"
+}

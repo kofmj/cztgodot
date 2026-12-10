@@ -13,7 +13,7 @@ import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from disasm_script import FILES, OPS, Names, big5, decode, fmt_arg, read_gll  # noqa: E402
+from disasm_script import FILES, OPS, Names, big5, decode, fmt_arg, read_gll, use_game  # noqa: E402
 
 END = 0xFFFF
 GOTO = 0x0001
@@ -428,6 +428,7 @@ class Decompiler:
 
 
 def main(game, out):
+    use_game(game)
     d = os.path.abspath(out)  # 向上找 extracted/text
     while not os.path.exists(os.path.join(d, 'text', 'maps.json')) and os.path.dirname(d) != d:
         d = os.path.dirname(d)

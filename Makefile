@@ -146,10 +146,10 @@ story-open: $(STORY) ## 生成并用浏览器打开剧情浏览页
 
 autoplay: ## 自动通关测试: 机器人从新游戏一路触发剧情直到到达第二段曲沃城, 日志 out/autoplay.log (AP DONE / AP STUCK)
 	@mkdir -p out
-	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --sd --autoplay --speed=4 --auto-battle --auto-advance=0.05 --no-encounter --ap-limit=3600 > ../out/autoplay.log 2>&1; \
+	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --sd --autoplay --speed=4 --auto-battle --auto-advance=0.05 --no-encounter --no-voice --ap-limit=3600 > ../out/autoplay.log 2>&1; \
 	  grep -E "^AP .*(PROGRESS|DONE|STUCK|LIMIT)|SCRIPT ERROR|AP BATTLE" ../out/autoplay.log | tail -40
 
-.PHONY: test-boss-hp test-item-use test-pad test-minimap packs win editor editor-run editor-test podtool pod-key test-mod-m1 test-mod-m6 test-mod-m7 test-mod-m8 test-mod-m9 test-mod-m10 test-mod-e2 test-mod-e4 test-mod-t1
+.PHONY: test-loading test-ground-item test-wave test-boss-hp test-figtalk-choice test-item-use test-equip-preview test-pad test-minimap packs win editor editor-run editor-test podtool pod-key test-mod-m1 test-mod-m6 test-mod-m7 test-mod-m8 test-mod-m9 test-mod-m10 test-mod-e2 test-mod-e4 test-mod-t1 test-swd4-mod-e2 test-swd4-mod-e4 test-swd4-mod-m1 test-swd4-mod-m10 test-swd4-mod-m6 test-swd4-mod-m7 test-swd4-mod-m8 test-swd4-mod-m9 test-swd4-mod-pod test-swd4-mod-t1 test-swd4-workshop test-rebirth rebirth-data test-guishen-upgrade
 pod-key: ## 生成 .pod 主密钥的本地副本 (不进仓库; 已有 masterkey.go 时沿用, 只补游戏端)
 	python3 -I $(T)/gen_pod_key.py
 
@@ -158,13 +158,16 @@ extractor-src: ## 同步提取程序源码到 Windows 打包目录 $(EXTRACTOR_S
 	@mkdir -p "$(EXTRACTOR_SRC)/tools" "$(EXTRACTOR_SRC)/godot/data/title_glyphs"
 	@rm -f "$(EXTRACTOR_SRC)"/tools/*.py
 	@for f in $(T)/*.py; do case "$$(basename $$f)" in gen_pod_key.py|gen_cnb_key.py|release.py|test_update_e2e.py) ;; *) cp "$$f" "$(EXTRACTOR_SRC)/tools/";; esac; done
-	cp $(T)/battle_vm.json $(T)/extractor.spec "$(EXTRACTOR_SRC)/tools/"
+	cp $(T)/battle_vm.json $(T)/battle_vm_swd4.json $(T)/extractor.spec "$(EXTRACTOR_SRC)/tools/"
 	cp godot/data/title_glyphs/masks.bin "$(EXTRACTOR_SRC)/godot/data/title_glyphs/"
 	cp $(T)/extractor_build/build.ps1 $(T)/extractor_build/build.bat $(T)/extractor_build/说明.txt "$(EXTRACTOR_SRC)/"
 	@echo "已同步到 $(EXTRACTOR_SRC) ($$(ls "$(EXTRACTOR_SRC)/tools" | wc -l | tr -d ' ') 个文件)"
 
 tex-swaps: ## 按 ACT 换贴图表 (MAPS.DAT 第 18 段, 例 晋兵乙青绿配色) → godot/data/tex_swaps.json 打进 czt.pck; 要原版目录, 玩家不用重新提取 (不进仓库)
 	python3 tools/export_tex_swaps.py "$(GAME)" $(OUT) godot/data/tex_swaps.json
+
+rebirth-data: ## 天书转生台召唤清单 (MAPS.DAT 第 14 段 {旗标, 怪物, 封印之蛋数}) → godot/data/ts_rebirth.json 打进 czt.pck; 要原版目录, 玩家不用重新提取 (不进仓库)
+	python3 -I tools/export_ts_rebirth.py "$(GAME)" godot/data/ts_rebirth.json
 
 dojo-data: ## 仙术道场修练需要值 (仙术记录 kv 0x3F9) → godot/data/dojo_need.json 打进 czt.pck; 以我们提取的为准, 玩家本机提取的数据表没有这一项也能用 (不进仓库)
 	python3 -I -c "import json; d=json.load(open('$(OUT)/game/battle.json'))['objs']; json.dump({k: v['learn_need'] for k, v in d.items() if v.get('learn_need')}, open('godot/data/dojo_need.json', 'w'), sort_keys=True); print('dojo_need', sum(1 for v in d.values() if v.get('learn_need')))"
@@ -198,14 +201,69 @@ test-minimap: ## 小地图验收: 三态、按钮、拖动、楼层、事件中�
 test-mod-m1: ## 创意工坊 M1 验收: 加载 mods/cheyun-gold, 令狐国东城老伯对话给 9999 金 (只一次, 存档保持) → M1 PASS / FAIL
 	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --mod=../mods/cheyun-gold --map=12201 --sd --auto-advance=0.05 --mod-m1-test 2>&1 | grep -E "^M1 (ok|FAIL|PASS)"
 
+test-rebirth: ## 天书转生台 (状态 9, 0x4bdae5 / 0x4bdb6f / 0x4bdfd0): 建造、打开、清单 / 颜色、召唤一次、蛋不够 / 已召唤 / 住不下、存读档 → REBIRTH PASS / FAIL
+	"$(GODOT)" --headless --path godot -s res://scripts/tests/rebirth_test_run.gd -- --map=12201 --sd --no-encounter --no-music 2>&1 | grep -E "^REBIRTH|SCRIPT ERROR"
+
+test-guishen-upgrade: ## 天书鬼神阵升级 (按钮 0x49ff24 → 升级预览 0x4a0ede / 0x49d97b → 扣费 0x4a2907 → 特效后 0x4a35a7 +1 级): 焦点 / 取消、小键盘 Enter / 手柄 A、资源不足、2–5 级费用、特效期间工具栏不收、配置画面状态 7 (0x4a3f78: 位置 1–5、放入 / 交换 / 迁出递补 / 预览)、5 级封顶、存读档 → GSUP PASS / FAIL
+	"$(GODOT)" --headless --path godot -s res://scripts/tests/guishen_upgrade_test_run.gd -- --map=12201 --sd --no-encounter --no-music 2>&1 | grep -E "^GSUP|SCRIPT ERROR"
+
 test-boss-hp: ## 魔王生命上限按无符号 16 位读 (0x403b36 movzx; 睚眦 42000 / 最终桓远之 64800 等 22 个, 以前被截成 1) → BOSSHP PASS / FAIL
 	$(GODOT) --headless --path godot -s res://scripts/tests/boss_hp_test.gd 2>&1 | grep -E "^BOSSHP"
+
+test-guard-battle: ## 战斗里的鬼神阵护驾: 记录 0x4a54c7 (后备每只各自整除再加, 第 0 格空 = 没有护驾) + 阵亡 0x4b132f (递补 0x4a8033 → 往前挪 0x4a7fe0, 只删住在这座的) → GUARD PASS / FAIL
+	"$(GODOT)" --headless --path godot -s res://scripts/tests/guard_battle_test.gd 2>&1 | grep -E "^GUARD|SCRIPT ERROR"
+
+test-kb-mode: ## 键盘模式 [0xafdc4c] / [0xb3dd34] 全局共用: 战斗鼠标 0x44d1d1 (按键才清)、主菜单各页置位的键、各画面本地副本改成全局 → KB PASS / FAIL
+	"$(GODOT)" --headless --path godot -s res://scripts/tests/kb_mode_test.gd 2>&1 | grep -E "^KB|SCRIPT ERROR"
+
+test-wave: ## 实际画面验收: 苍之涛 FIGTALK 0x9a 同一场战斗里换战场 (0x4458b9: 敌人换波、累计经验 / 我方状态保留、新一波图鉴 +5) + 战场 177 强制胜利 0x96 / 0x99 两条分支 + 换波清特效 / 雨线 + 黑龙 0x9a (0x46b020); 每种 150 秒超时 → WAVE PASS / FAIL (要窗口: --bg --park-mouse)
+	@fail=0; for c in w35 b177a b177b fxclr s92; do \
+	  case $$c in s92) a="--game=swd4 --sd --map=12103";; *) a="--map=12609 --pos=20997,1448,17745 --flags=1,2,3";; esac; \
+	  log=$$(mktemp); ( cd godot && exec "$(GODOT)" --path . res://scenes/field.tscn -- --bg --park-mouse --no-encounter --no-music $$a --wave-test=$$c > $$log 2>&1 ) & pid=$$!; \
+	  for i in $$(seq 1 150); do kill -0 $$pid 2>/dev/null || break; sleep 1; done; kill $$pid 2>/dev/null && echo "WAVE FAIL $$c 超时"; wait $$pid 2>/dev/null; \
+	  grep -E "^WAVE (ok|FAIL|note)|SCRIPT ERROR" $$log | sed "s|^|[$$c] |"; grep -q "^WAVE PASS" $$log || fail=1; rm -f $$log; \
+	done; rm -f godot/override.cfg; [ $$fail = 0 ] && echo "WAVE PASS" || echo "WAVE FAIL"
+
+test-screen-kb: ## 实际画面验收: 苍之涛 指令环按当前方向确认 (0x44ce3b) / 键盘模式 (0x44d1d1) / 掉落 (0x45aa24) / 强制胜利 0x96 0x97 (0x45cb95 / 0x45cb64)、商店键盘模式 (0x45d688)、物品 / 装备页悬停 (0x487b14 / 0x4806ad); 黑龙 R 逃跑 (0x47240f) / 掉落 (0x47dac0)、主菜单 / 召唤 / 大地图询问框 (0x48d380); 每种 150 秒超时 → SKB PASS / FAIL (要窗口: --bg --park-mouse)
+	@fail=0; for c in ring fv2 shop menu itempop swd4/swflee swd4/swring swd4/swask; do \
+	  case $$c in swd4/swask) a="--game=swd4 --sd --map=12001 --pos=1000,0,1000 --flags=1,2,4 --screen-kb-test=$${c#swd4/}";; swd4/*) a="--game=swd4 --sd --map=12103 --screen-kb-test=$${c#swd4/}";; *) a="--map=12609 --pos=20997,1448,17745 --screen-kb-test=$$c";; esac; \
+	  log=$$(mktemp); ( cd godot && exec "$(GODOT)" --path . res://scenes/field.tscn -- --bg --park-mouse --no-encounter --no-music $$a > $$log 2>&1 ) & pid=$$!; \
+	  for i in $$(seq 1 150); do kill -0 $$pid 2>/dev/null || break; sleep 1; done; kill $$pid 2>/dev/null && echo "SKB FAIL $$c 超时"; wait $$pid 2>/dev/null; \
+	  grep -E "^SKB (ok|FAIL|note)|SCRIPT ERROR" $$log | sed "s|^|[$$c] |"; grep -q "^SKB PASS" $$log || fail=1; rm -f $$log; \
+	done; rm -f godot/override.cfg; [ $$fail = 0 ] && echo "SKB PASS" || echo "SKB FAIL"
+
+test-figtalk-choice: ## 战斗剧情选项: 井陉树精 战场 49「是 / 否」(0x465656) 键盘 / 手柄 / 鼠标 × 是 / 否 × 有 / 没有神木精元 + 键盘模式 [0xafdc4c] 3 种; 黑龙 墨地 战场 9 两项选项 (0x48d380) 键盘 / 鼠标 / 键盘模式; 每种 150 秒超时 → FTC PASS / FAIL (要窗口: --bg --park-mouse)
+	@fail=0; for c in key:0:none key:1:none key:0:item key:1:item pad:1:none pad:0:item mouse:0:none mouse:1:none mouse:1:item kbclick:0:item kbrclick:1:none kbmotion:1:item \
+	    swd4/key:1 swd4/mouse:0 swd4/mouse:1 swd4/kbclick:1 swd4/kbmotion:1; do \
+	  case $$c in swd4/*) a="--game=swd4 --sd --map=12103 --figtalk-choice-test=$${c#swd4/}";; *) a="--map=12609 --pos=20997,1448,17745 --figtalk-choice-test=$$c";; esac; \
+	  log=$$(mktemp); ( cd godot && exec "$(GODOT)" --path . res://scenes/field.tscn -- --bg --park-mouse --no-encounter --no-music $$a > $$log 2>&1 ) & pid=$$!; \
+	  for i in $$(seq 1 150); do kill -0 $$pid 2>/dev/null || break; sleep 1; done; kill $$pid 2>/dev/null && echo "FTC FAIL $$c 超时"; wait $$pid 2>/dev/null; \
+	  grep -E "^FTC (ok|FAIL)|SCRIPT ERROR" $$log | sed "s|^|[$$c] |"; grep -q "^FTC PASS" $$log || fail=1; rm -f $$log; \
+	done; rm -f godot/override.cfg; if [ $$fail = 0 ]; then echo "FTC PASS"; else echo "FTC FAIL"; fi
 
 test-hidden-spot: ## 隐藏调查点: 令狐国古井 2060 (开局隐藏, 乞丐说出秘密后 show_actor) 调查 21 次得一百钱、再 11 次得恩居图一 → HS PASS / FAIL
 	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --map=12201 --sd --auto-advance=0.05 --no-encounter --no-music --hidden-spot-test 2>&1 | grep -E "^HS (ok|FAIL|PASS)"
 
+test-act-frozen: ## 黑龙地图角色不带 0x20 时 ACT 不推进 (0x4afae0 / 0x4b003d): 墨家大寨 2042 载入停第一帧、set_pose 置 0x20 开播、清 0x20 定格、walk_to 走动中推进 / 走完置 0x20 → AF PASS / FAIL (要窗口: --bg --park-mouse)
+	@log=$$(mktemp); ( cd godot && exec "$(GODOT)" --path . res://scenes/field.tscn -- --bg --park-mouse --game=swd4 --sd --map=12101 --pos=4495,505,3500 --auto-advance=0.05 --no-encounter --no-music --act-frozen-test > $$log 2>&1 ) & pid=$$!; \
+	for i in $$(seq 1 120); do kill -0 $$pid 2>/dev/null || break; sleep 1; done; kill $$pid 2>/dev/null && echo "AF FAIL 超时"; wait $$pid 2>/dev/null; \
+	grep -E "^AF (ok|FAIL|PASS)|SCRIPT ERROR" $$log; rm -f $$log godot/override.cfg
+
+test-loading: ## 换地图读取画面: 苍之涛 0x46e1ba (9005) / 黑龙 0x49af20 (背景 9027「读取」640×480 每画一次推进一帧、进度条 9070 动作 3 / 框动作 4 在 (200,430)) → LD PASS / FAIL (要窗口: --bg --park-mouse)
+	@for g in czt swd4; do log=$$(mktemp); ( cd godot && exec "$(GODOT)" --path . res://scenes/field.tscn -- --bg --park-mouse --game=$$g --sd $$( [ $$g = swd4 ] && echo --map=12101 || echo --map=12201 --loading-dest=12403 ) --no-music --no-encounter --loading-test > $$log 2>&1 ) & pid=$$!; \
+	for i in $$(seq 1 120); do kill -0 $$pid 2>/dev/null || break; sleep 1; done; kill $$pid 2>/dev/null && echo "LD FAIL $$g 超时"; wait $$pid 2>/dev/null; \
+	echo "[$$g]"; grep -E "^LD (ok|FAIL|PASS)|SCRIPT ERROR" $$log; rm -f $$log godot/override.cfg; done
+
+test-ground-item: ## 黑龙地上物品 (墨家大寨瞭望台 4032, ACT 30 动作 14, 标志 0x6c4): 鼠标点击重新拾取不跳过 0x200 (0x4ad468) / 距离 > 350 不拿、空格拾取、拾取后隐藏且粒子停发、换图回来仍隐藏 → GI PASS / FAIL (要窗口: --bg --park-mouse)
+	@log=$$(mktemp); ( cd godot && exec "$(GODOT)" --path . res://scenes/field.tscn -- --bg --park-mouse --game=swd4 --sd --map=12101 --pos=6653,500,8300 --auto-advance=0.05 --no-encounter --no-music --ground-item-test > $$log 2>&1 ) & pid=$$!; \
+	for i in $$(seq 1 150); do kill -0 $$pid 2>/dev/null || break; sleep 1; done; kill $$pid 2>/dev/null && echo "GI FAIL 超时"; wait $$pid 2>/dev/null; \
+	grep -E "^GI (ok|FAIL|PASS)|SCRIPT ERROR" $$log; rm -f $$log godot/override.cfg
+
 test-item-use: ## 地图菜单使用道具: 可用判断 (0x488af9)、永久加值 / 回复 / 对象类别 / 全体 / 复活 (0x48982f, 0x488ffa) → IU PASS / FAIL
 	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --map=12201 --sd --no-encounter --no-music --item-use-test 2>&1 | grep -E "^IU (ok|FAIL|PASS)|SCRIPT ERROR"
+
+test-equip-preview: ## 装备页换装备预览 (0x48202d): 武器 / 防具 / 饰品 / 鞋 的五项增减、编号相同不画、预览不改装备 → EP PASS / FAIL
+	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --game=czt --map=12201 --sd --no-encounter --no-music --equip-preview-test 2>&1 | grep -E "^EP (ok|FAIL|PASS)|SCRIPT ERROR"
 
 test-mod-m6: ## 创意工坊 M6 验收: mods/m6-items 自定义物品 (复制原版记录、对话拿到、地图使用、存读档、失效物品) → M6 PASS / FAIL
 	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --mod=../mods/m6-items --map=12201 --sd --auto-advance=0.05 --mod-m6-test --quit-after=6000 2>&1 | grep -E "^M6 (ok|FAIL|PASS)"
@@ -230,6 +288,47 @@ test-mod-t1: ## 创意工坊 T1 验收: mods/t1-tweaks 的 tweaks.json (Esc 开�
 
 test-mod-e4: ## 创意工坊 E4 验收: mods/e4-chars 改队员 (名字 / 初始数值 / 成长表 / 地图模型) 和开局 (金钱 / 物品 / 开局队伍) → E4 PASS / FAIL
 	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --mod=../mods/e4-chars --map=12201 --sd --mod-e4-test --quit-after=6000 2>&1 | grep -E "^E4 |SCRIPT ERROR"
+
+# ---- 黑龙创意工坊验收 (mods/swd4-*, scripts/tests/swd4_mod_*_test.gd; field --swd4-mod-test=名) ----
+SWD4_MOD_RUN = cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --game=swd4 --sd --auto-advance=0.05 --no-music
+
+test-swd4-workshop: ## 黑龙工坊界面验收: user://swd4/mods 放临时 mod → 默认不启用、Enter 启用 (设置节 [mods_swd4])、Shift+↓ 排序、刷新、苍之涛 mod 无法加载、删除确认 → SWWS PASS / FAIL
+	"$(GODOT)" --path godot -s res://scripts/tests/swd4_workshop_test.gd -- --bg --park-mouse --game=swd4 --no-music 2>&1 | grep -E "^SWWS |SCRIPT ERROR"
+
+test-swd4-mod-pod: podtool ## 黑龙工坊 .pod: 用临时测试密钥把 swd4-npc-gold / cheyun-gold 打成 .pod → 黑龙加载黑龙包跑 M1、拒绝苍之涛包; 苍之涛跑 M1 时拒绝黑龙包 → SWM1 PASS + M1 PASS
+	@mkdir -p out/podtest
+	@[ -f out/podtest/test_author.pem ] || out/podtool keygen out/podtest/test_author.pem >/dev/null
+	@out/podtool pack mods/swd4-npc-gold out/podtest/swd4-npc-gold.pod out/podtest/test_author.pem >/dev/null
+	@out/podtool pack mods/cheyun-gold out/podtest/cheyun-gold.pod out/podtest/test_author.pem >/dev/null
+	$(SWD4_MOD_RUN) --mod=../out/podtest/swd4-npc-gold.pod --mod=../out/podtest/cheyun-gold.pod --map=12103 --no-encounter --swd4-mod-test=m1 --quit-after=6000 2>&1 | grep -E "^SWM1 (FAIL|PASS)|MOD |SCRIPT ERROR"
+	cd godot && "$(GODOT)" --headless --path . res://scenes/field.tscn -- --mod=../out/podtest/cheyun-gold.pod --mod=../out/podtest/swd4-npc-gold.pod --map=12201 --sd --auto-advance=0.05 --mod-m1-test 2>&1 | grep -E "^M1 (FAIL|PASS)|MOD |SCRIPT ERROR"
+
+test-swd4-mod-m1: ## 黑龙工坊 M1 验收: mods/swd4-npc-gold 洛阳城老伯给 9999 钱 (只一次、存读档)、苍之涛 mod 在黑龙里不加载 → SWM1 PASS / FAIL
+	$(SWD4_MOD_RUN) --mod=../mods/swd4-npc-gold --map=12103 --no-encounter --swd4-mod-test=m1 --quit-after=6000 2>&1 | grep -E "^SWM1 |SCRIPT ERROR"
+
+test-swd4-mod-e2: ## 黑龙工坊 E2 验收: mods/swd4-e2-override 改原版事件 2174、改 / 删原版 NPC、没改的照旧 → SWE2 PASS / FAIL
+	$(SWD4_MOD_RUN) --mod=../mods/swd4-e2-override --map=12103 --no-encounter --swd4-mod-test=e2 --quit-after=8000 2>&1 | grep -E "^SWE2 |SCRIPT ERROR"
+
+test-swd4-mod-m7: ## 黑龙工坊 M7 验收: mods/swd4-m7-quest 任务 (記載「事」页未完成 / 已完成、草药不够不收、交任务 +500 钱、存读档) → SWM7 PASS / FAIL
+	$(SWD4_MOD_RUN) --mod=../mods/swd4-m7-quest --map=12103 --no-encounter --swd4-mod-test=m7 --quit-after=8000 2>&1 | grep -E "^SWM7 |SCRIPT ERROR"
+
+test-swd4-mod-m6: ## 黑龙工坊 M6 验收: mods/swd4-m6-items 自定义物品 (复制草药 / 地脉血泉、对话拿到、菜单使用、商店买、存读档、失效物品、校验) → SWM6 PASS / FAIL
+	$(SWD4_MOD_RUN) --mod=../mods/swd4-m6-items --map=12103 --no-encounter --swd4-mod-test=m6 --quit-after=8000 2>&1 | grep -E "^SWM6 |SCRIPT ERROR"
+
+test-swd4-mod-m8: ## 黑龙工坊 M8 验收: mods/swd4-m8-battle 自定义怪物 (复制原版黏怪、按等级 / 系数现算数值) + 战斗 (复制原版战场 3)、对话开战、经验金钱资源掉落 → SWM8 PASS / FAIL
+	$(SWD4_MOD_RUN) --mod=../mods/swd4-m8-battle --map=12103 --no-encounter --auto-battle --speed=4 --swd4-mod-test=m8 --quit-after=20000 2>&1 | grep -E "^SWM8 |SCRIPT ERROR"
+
+test-swd4-mod-e4: ## 黑龙工坊 E4 / E5 验收: mods/swd4-e4-chars 改队员 (名字 / 开局等级 / 属性系数 / 成长行)、开局 (金钱 / 物品 / 技能 / 在队)、新技能、改原版技能 → SWE4 PASS / FAIL
+	$(SWD4_MOD_RUN) --mod=../mods/swd4-e4-chars --map=12103 --no-encounter --swd4-mod-test=e4 --quit-after=6000 2>&1 | grep -E "^SWE4 |SCRIPT ERROR"
+
+test-swd4-mod-t1: ## 黑龙工坊 T1 验收: mods/swd4-t1-tweaks (Esc 开黑龙主菜单到系統页、滚轮调镜头 / 标志 0x20 不动、Tab 复原、战斗飘字换 mod 样式) → SWT1 PASS / FAIL (要窗口: --bg --park-mouse)
+	cd godot && "$(GODOT)" --path . res://scenes/field.tscn -- --bg --park-mouse --game=swd4 --sd --no-music --no-encounter --mod=../mods/swd4-t1-tweaks --map=12103 --swd4-mod-test=t1 --quit-after=40000 2>&1 | grep -E "^SWT1 |SCRIPT ERROR"; rm -f override.cfg
+
+test-swd4-mod-m10: ## 黑龙工坊 M10 验收: mods/swd4-m10-encounter 墨丘大地图遇敌加 mod 战斗、打倒计数变量、mod 怪物不能收化、按变量领赏 → SWM10 PASS / FAIL
+	$(SWD4_MOD_RUN) --mod=../mods/swd4-m10-encounter --map=12103 --no-encounter --auto-battle --speed=4 --swd4-mod-test=m10 --quit-after=20000 2>&1 | grep -E "^SWM10 |SCRIPT ERROR"
+
+test-swd4-mod-m9: ## 黑龙工坊 M9 验收: mods/swd4-m9-model 自定义战斗模型 (动作表照抄原版黏怪、待机 24 / 受伤 27 / 出手播指定动画、打赢) → SWM9 PASS / FAIL
+	$(SWD4_MOD_RUN) --mod=../mods/swd4-m9-model --map=12103 --no-encounter --auto-battle --speed=4 --swd4-mod-test=m9 --quit-after=30000 2>&1 | grep -E "^SWM9 |SCRIPT ERROR"
 
 demo-video: ## 录制演示视频: 声明 → 标题 → 序章开场演出 (Godot 录像模式, 自动翻页) → out/prologue_demo.mp4 (含原版素材, 请勿分发)
 	@mkdir -p out
@@ -288,8 +387,8 @@ $(VALIDATOR): $(T)/validate/package.json
 
 # ---------------- Godot ----------------
 
-start: $(UI) $(TEXT) godot-import ## 启动游戏 (缺少的素材会先自动提取); make start HD=1 高清 / HD=0 普通
-	"$(GODOT)" --path godot -- $(HD_ARG)
+start: $(UI) $(TEXT) godot-import ## 启动游戏 (缺少的素材会先自动提取; 带 --wip-games, 启动时列出还没做完的黑龙); make start HD=1 高清 / HD=0 普通
+	"$(GODOT)" --path godot -- --wip-games $(HD_ARG)
 
 godot: start ## 同 make start
 
@@ -320,7 +419,7 @@ win: check-godot ## 导出 Windows 版 → out/win/czt.exe (+ czt.pck), 素材�
 	@for f in $(PACKS)/*.pck; do case "$$f" in */hd4.pck) ln -f "$$f" out/hd4.pck;; *) ln -f "$$f" out/win/packs/;; esac; done
 	@cp tools/win_readme.txt out/win/说明.txt
 
-win-lite: check-godot cnb-key dojo-data tex-swaps ## 导出 Windows 本机提取版 → out/win_lite/ (czt.exe + czt.pck + 说明; 提取程序由游戏从 CNB 自动下载, 见 updater.gd); 发布: tools/release.py publish
+win-lite: check-godot cnb-key dojo-data tex-swaps rebirth-data ## 导出 Windows 本机提取版 → out/win_lite/ (czt.exe + czt.pck + 说明; 提取程序由游戏从 CNB 自动下载, 见 updater.gd); 发布: tools/release.py publish
 	@rm -rf out/win_lite && mkdir -p out/win_lite
 	"$(GODOT)" --headless --path godot --export-release "Windows Desktop" ../out/win_lite/czt.exe
 	@cp tools/win_lite_readme.txt out/win_lite/说明.txt

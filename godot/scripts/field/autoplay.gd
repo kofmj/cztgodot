@@ -6,7 +6,8 @@ extends Node
 ##   推进 = 持久状态有变化 (旗标 8080 / 8052 是临时旗标, 不算) 或换了地图
 ##   当前地图没有可试的候选时, 沿出口图 (事件框里的 change_map) 找最近一张还有可试候选的地图, 走过去
 ##   选项: 先选第一个; 同一触发点依赖没变时依次换第 2、3… 个 (Dialog.auto_choice)
-## 参数: --autoplay [--speed=4] [--ap-limit=秒] ; 一般搭配 --auto-battle --auto-advance=0.05 --no-encounter --sd
+## 参数: --autoplay [--speed=4] [--ap-limit=秒] ; 一般搭配 --auto-battle --auto-advance=0.05 --no-encounter --sd --no-voice
+##   (--no-voice: 不播配音; 不加时 --auto-advance 每句等配音说完, 有配音包时开场事件 10 就要几分钟)
 ## 输出: 「AP …」日志行; 结束时打印 AP DONE / AP STUCK 和统计
 
 const PROLOGUE_MAPS := [12403, 12201, 12202, 12412, 12603, 12607, 12602, 12605, 12606, 12609, 12610, 12604, 13029]   # 13029 天书世界 (可随时进出的教学区)
@@ -38,6 +39,11 @@ var portals := {}      # 事件框键 → true: 触发后把主角送到同一�
 var links := {}        # 地图 → [[触发位置, 落点], ...]: 图内传送 (事件框 / 角色事件触发后换了区域), 跨图寻路也走它
 var portal_used := {}  # "全局状态#区域#框键" → true: 本状态下从这个区域用过的传送框
 var stale_maps := {}   # 地图 → 全局状态哈希: 到了那张图 (该状态下) 没有可试的候选   # 本轮挑候选时主角所在区域
+## 按游戏不同的数据 (黑龙子类 AutoplaySwd4 覆盖; 这里是苍之涛的值)
+var temp_flags: Array = TEMP_FLAGS
+var avoid_maps: Array = AVOID_MAPS
+var watchdog := WATCHDOG
+var flood_cap := 60000   # 泛洪最多几格 (苍之涛 60000; 黑龙子类放大, 见 AutoplaySwd4._init)
 
 
 func _ready() -> void:
@@ -59,7 +65,7 @@ func _say(s: String) -> void:
 # ---------------- 状态 ----------------
 
 func _snapshot() -> Dictionary:
-	var fl: Array = State.flags.keys().filter(func(f): return int(f) not in TEMP_FLAGS)
+	var fl: Array = State.flags.keys().filter(func(f): return int(f) not in temp_flags)
 	fl.sort()
 	var it := {}
 	for k in State.items:
@@ -148,7 +154,7 @@ func _deps(eid: int, seen := {}) -> Array:
 				if not seen.has(int(a[0])):
 					for k in _deps(int(a[0]), seen):
 						out[k] = true
-	for k in TEMP_FLAGS:
+	for k in temp_flags:
 		out.erase("F%d" % k)
 	var r := out.keys()
 	r.sort()
@@ -167,6 +173,11 @@ func _val(k: String) -> Variant:
 			return int(State.items.get(int(k.substr(1)), 0))
 		"M":
 			return State.money
+	return _monster_count()
+
+
+## 天书居民数 (if_has_monster_goto / if_monster_room_goto 的依赖值)
+func _monster_count() -> int:
 	return State.ts_residents.size()
 
 
@@ -292,16 +303,24 @@ var _walls_dbg: Array = []
 var passable := {}   # 事件框键 → {依赖快照哈希: true}: 触发过、状态没变、也没把主角推开 → 当时可以直接走过
 
 
-func _box_aabb(b: Dictionary) -> AABB:
+## 事件框 / 主角盒子用 [min x, y, z, max x, y, z] 数组, 重叠判断走 field.box_overlap (同游戏 _check_boxes, 0x4103bc 严格重叠)。
+## 不用 Godot AABB: 黑龙洛阳城 12103 的框 7254 原数据 min.z 50 > max.z −50 (尺寸为负), AABB.intersects 每次调用都报
+## 「AABB size is negative」(泛洪每格都查 → 几分钟 200 万行日志)。公式与 AABB.intersects 相同 (两边都严格不等),
+## 正尺寸的框结果不变; 7254 这种反过来的框按原版公式只有 z 向长度 > 100 的盒子才碰得到, 主角永远踩不到, 和游戏一致
+func _box_arr(b: Dictionary) -> Array:
 	var p: Array = b.pos
 	var mn: Array = b.min
 	var mx: Array = b.max
-	return AABB(Vector3(p[0] + mn[0], p[1] + mn[1], p[2] + mn[2]), Vector3(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]))
+	return [p[0] + mn[0], p[1] + mn[1], p[2] + mn[2], p[0] + mx[0], p[1] + mx[1], p[2] + mx[2]]
 
 
-func _leader_at(g: Vector3) -> AABB:
-	var b: Array = field.leader_box(g)
-	return AABB(Vector3(b[0], b[1], b[2]), Vector3(b[3] - b[0], b[4] - b[1], b[5] - b[2]))
+func _leader_at(g: Vector3) -> Array:
+	return field.leader_box(g)
+
+
+## 盒子数组每边外扩 m (= AABB.grow)
+static func _grow(b: Array, m: float) -> Array:
+	return [b[0] - m, b[1] - m, b[2] - m, b[3] + m, b[4] + m, b[5] + m]
 
 
 var _flood_nowalls := false
@@ -346,6 +365,22 @@ func _trivial(eid: int, seen := {}) -> bool:
 const LAYER_DY := 20.0
 
 
+## 泛洪遇到没有地面的缝: 从缝边 e 沿 dv 跨过去的落点 (没有 → null)。苍之涛: 跑步一步 RUN_SPEED 处有地面就算跨得过
+## (黑龙子类另加载具飞越, 见 AutoplaySwd4)
+func _gap_jump(e: Vector3, dv: Vector3) -> Variant:
+	var jq: Vector3 = e + dv * float(field.RUN_SPEED)
+	var fj: Variant = field.floor_at(jq, e.y)
+	if fj == null:
+		return null
+	jq.y = fj
+	return jq
+
+
+## 泛洪时主角站到 g 会不会被角色挡住 (子类可换成预先算好盒子的版本)
+func _actor_blocked(g: Vector3, overlap: Array) -> bool:
+	return field.blocked_by_actor_at(g, overlap)
+
+
 func _flood(start_at: Variant = null) -> void:
 	_reach.clear()
 	var start: Vector3 = field.player.gpos if start_at == null else start_at
@@ -360,8 +395,8 @@ func _flood(start_at: Variant = null) -> void:
 			if _flood_nowalls or passable.get(key, {}).has(_dep_snap(eid).hash()) or OS.get_cmdline_user_args().has("--ap-nowalls") \
 					or _trivial(eid):
 				continue
-			var bb := _box_aabb(b)
-			if not bb.intersects(_leader_at(start)):
+			var bb := _box_arr(b)
+			if not field.box_overlap(_leader_at(start), bb):
 				walls.append(bb)
 				_walls_dbg.append(key)
 	# 起点就和主角重叠的角色 (会走动的 NPC 走到主角身上): 实际移动时两人会被弹开 (0x469790), 泛洪时不当墙
@@ -377,7 +412,7 @@ func _flood(start_at: Variant = null) -> void:
 	layers[Vector2i(k0.x, k0.y)] = [start.y]
 	var queue: Array = [k0]
 	var dirs := [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]
-	while queue.size() and _reach.size() < 60000:
+	while queue.size() and _reach.size() < flood_cap:
 		var k: Vector3i = queue.pop_front()
 		var y: float = _reach[k]
 		for d in dirs:
@@ -403,12 +438,11 @@ func _flood(start_at: Variant = null) -> void:
 							break
 						e = g + dv * float(t)
 						e.y = fe
-					var jq: Vector3 = e + dv * float(field.RUN_SPEED)
-					var fj: Variant = field.floor_at(jq, e.y)
-					if fj == null:
+					var jv: Variant = _gap_jump(e, dv)
+					if jv == null:
 						ok = false
 						break
-					jq.y = fj
+					var jq: Vector3 = jv
 					if field._blocked_by_box(jq):
 						ok = false
 						break
@@ -422,10 +456,13 @@ func _flood(start_at: Variant = null) -> void:
 				sub += 1
 			if not ok:
 				continue
-			if field._blocked_by_box(g) or field.blocked_by_actor_at(g, overlap):
+			# 跨缝落点超出相邻格 (只有黑龙载具飞越会: 一次探到几百单位外, 见 AutoplaySwd4._gap_jump; 跑步跨缝 14 单位落不出相邻格) → 记到落点所在格
+			if Vector2(g.x - n2.x * GRID, g.z - n2.y * GRID).length() > GRID:
+				n2 = Vector2i(roundi(g.x / GRID), roundi(g.z / GRID))
+			if field._blocked_by_box(g) or _actor_blocked(g, overlap):
 				continue
 			var la := _leader_at(g)
-			if walls.any(func(w): return (w as AABB).intersects(la)):
+			if walls.any(func(w): return field.box_overlap(la, w)):
 				continue
 			var ys: Array = layers.get_or_add(n2, [])
 			if ys.any(func(yy): return absf(float(yy) - g.y) < LAYER_DY):
@@ -474,6 +511,11 @@ func _flood(start_at: Variant = null) -> void:
 		_reach = best
 
 
+## 站在 g 能不能和角色 ac 搭话: 苍之涛只认空格调查 (面向角色)。黑龙子类覆盖, 另认鼠标点击 (AutoplaySwd4)
+func _talk_hit(ac: FieldActor, g: Vector3) -> bool:
+	return field.is_investigate_hit(ac, g, FieldActor.facing_of(ac.gpos - g))
+
+
 ## 能走到的、离目标最近的格 (actor: 水平距离 ≤ 118; box: 主角包围盒碰到框) → 位置, 走不到返回 null
 func _reach_spot(c: Dictionary) -> Variant:
 	var best: Variant = null
@@ -500,8 +542,8 @@ func _reach_spot(c: Dictionary) -> Variant:
 			var dd := Vector2(g.x - ap.x, g.z - ap.z).length()
 			if dd >= bd or dd > 600.0:
 				continue
-			# 同空格调查 (field.is_investigate_hit, 0x47c770): 面向角色时盒子前推 50 后重叠, 或 3D 距离 ≤ 100
-			if field.is_investigate_hit(ac, g, FieldActor.facing_of(ap - g)):
+			# 同空格调查 (field.is_investigate_hit, 0x47c770): 面向角色时盒子前推 50 后重叠, 或 3D 距离 ≤ 100 (黑龙子类另加鼠标点击)
+			if _talk_hit(ac, g):
 				bd = dd
 				best = g
 		# 格点 (50 一格) 都差一点够不着: 角色站在可走区域边缘外 (例 霍山结界迷宫的飞行平台 5705–5707, 停在楼层边上、
@@ -524,20 +566,20 @@ func _reach_spot(c: Dictionary) -> Variant:
 					if field._blocked_by_box(q) or field.blocked_by_actor_at(q):
 						break
 					p = q
-					if field.is_investigate_hit(ac, p, FieldActor.facing_of(ap - p)):
+					if _talk_hit(ac, p):
 						var d2 := Vector2(p.x - ap.x, p.z - ap.z).length()
 						if d2 < bd:
 							bd = d2
 							best = p
 						break
 	else:
-		var bb := _box_aabb(c.box)
-		var cen := bb.get_center()
+		var bb := _box_arr(c.box)
+		var cen := Vector3(bb[0] + bb[3], bb[1] + bb[4], bb[2] + bb[5]) * 0.5
 		for k in _reach:
 			var g2 := Vector3(k.x * GRID, _reach[k], k.y * GRID)
 			# 目标框本身被当成墙排除了: 找框外紧邻的格, 再往框里迈一步
 			var dd2 := Vector2(g2.x - cen.x, g2.z - cen.z).length()
-			if dd2 < bd and _leader_at(g2).grow(GRID * 1.5).intersects(bb):
+			if dd2 < bd and field.box_overlap(_grow(_leader_at(g2), GRID * 1.5), bb):
 				bd = dd2
 				best = g2
 		if best != null:
@@ -592,7 +634,7 @@ func _candidates() -> Array:
 
 func _candidates_all() -> Array:
 	var out: Array = []
-	var avoid := func(eid: int) -> bool: return _dests(eid).any(func(d): return int(d) in AVOID_MAPS)
+	var avoid := func(eid: int) -> bool: return _dests(eid).any(func(d): return int(d) in avoid_maps)
 	for a in field.actors.values():
 		if a == field.player or not field._can_talk(a) or field.event_code(a.event_id).is_empty():
 			continue
@@ -604,7 +646,16 @@ func _candidates_all() -> Array:
 		if State.trigger_enabled(eid) and field.event_code(eid).size() and not avoid.call(eid) and not _trivial(eid):
 			out.append({"key": "B%d@%d:%d" % [eid, field.map_id, i], "eid": eid, "kind": "B", "box": b, "dests": _dests(eid)})
 		i += 1
-	# 道具菜单里能启动事件的道具 (同 main_menu: 玉蝉 5526–5533 需旗标 1037 → 事件 道具号 − 5001; 土地神符 3902 → 本图 talisman_event)
+	for u in _item_uses():
+		if field.event_code(int(u[1])).size():
+			out.append({"key": "I%d@%d" % [u[0], field.map_id], "eid": int(u[1]), "kind": "I", "item": int(u[0]),
+				"near": _near_actor(int(u[1])), "dests": _dests(int(u[1]))})
+	return out
+
+
+## 道具菜单里能启动事件的道具 [[道具号, 事件号], ...]
+## (同 main_menu: 玉蝉 5526–5533 需旗标 1037 → 事件 道具号 − 5001; 土地神符 3902 → 本图 talisman_event)
+func _item_uses() -> Array:
 	var uses: Array = []
 	if State.test_flag(1037):
 		for iid in range(5526, 5534):
@@ -612,11 +663,7 @@ func _candidates_all() -> Array:
 				uses.append([iid, iid - 5001])
 	if State.item_count(3902) > 0 and field.map_info.get("talisman_event") != null:
 		uses.append([3902, int(field.map_info.talisman_event)])
-	for u in uses:
-		if field.event_code(int(u[1])).size():
-			out.append({"key": "I%d@%d" % [u[0], field.map_id], "eid": int(u[1]), "kind": "I", "item": int(u[0]),
-				"near": _near_actor(int(u[1])), "dests": _dests(int(u[1]))})
-	return out
+	return uses
 
 
 ## 事件开头要求站在哪个角色旁边 (第一条 if_near_actor_goto 的角色, 距离): 用道具前先走过去
@@ -650,7 +697,7 @@ func _gstate() -> int:
 
 
 func _snapshot_lite() -> Dictionary:
-	var fl: Array = State.flags.keys().filter(func(f): return int(f) not in TEMP_FLAGS)
+	var fl: Array = State.flags.keys().filter(func(f): return int(f) not in temp_flags)
 	fl.sort()
 	return {"flags": fl, "vars": State.actor_vars, "items": State.items, "trig": State.triggers_off.keys(), "party": State.party}
 
@@ -667,10 +714,10 @@ func _map_fresh(mid: int, from: Variant = null, hot := false) -> bool:
 		var eid := int(b.event)
 		if not _same_area(mid, from, Vector3(b.pos[0], b.pos[1], b.pos[2])):
 			continue
-		if State.trigger_enabled(eid) and field.event_code(eid).size() and _dests(eid).is_empty() and (not hot or _is_hot(eid)):
+		if State.trigger_enabled(eid) and field.event_code(eid).size() and _box_fresh_ok(eid) and (not hot or _is_hot(eid)):
 			if _fresh_choice({"key": "B%d@%d:%d" % [eid, mid, i], "eid": eid}, false) >= 0:
 				return true
-	for r in mi.get("npcs", []):
+	for r in _map_npcs(mid):
 		var aid := int(r.actor)
 		var s: Dictionary = State.actors.get(aid, {})
 		if s.has("map") and int(s.map) != mid:
@@ -681,10 +728,25 @@ func _map_fresh(mid: int, from: Variant = null, hot := false) -> bool:
 		if bool(s.get("hidden", int(r.get("flags", 0)) & 0x1)) or not (int(r.get("flags", 0)) & 0x6c00):
 			continue
 		var eid2 := int(s.get("event", r.event))
-		if eid2 > 0 and field.event_code(eid2).size() and (not hot or _is_hot(eid2)):
+		if eid2 > 0 and field.event_code(eid2).size() and (not hot or _is_hot(eid2)) and _npc_fresh_ok(eid2):
 			if _fresh_choice({"key": "A%d:%d" % [aid, eid2], "eid": eid2}, false) >= 0:
 				return true
 	return false
+
+
+## _map_fresh 看的、地图 mid 上的常驻角色记录 (苍之涛: 只看 MAPS.DAT 段 2 本图的初始记录; 黑龙子类另加被脚本搬过来的角色)
+func _map_npcs(mid: int) -> Array:
+	return field.maps.get(str(mid), {}).get("npcs", [])
+
+
+## _map_fresh 里事件框 eid 能不能算「还有可试的」(苍之涛: 只算不换图的框; 黑龙子类另算没执行过的主线事件)
+func _box_fresh_ok(eid: int) -> bool:
+	return _dests(eid).is_empty()
+
+
+## _map_fresh 里角色事件 eid 能不能算「还有可试的」(苍之涛: 都算; 黑龙子类排除无条件的角色门)
+func _npc_fresh_ok(_eid: int) -> bool:
+	return true
 
 
 ## 出口图上最近的「还有可试候选」的地图 → 当前地图上该走的出口候选
@@ -747,7 +809,7 @@ func _route_bfs(cands: Array, allow_world: bool, hot := false) -> Variant:
 	var queue: Array = []   # [地图, 落点 (Vector3 或 null), 第一步出口候选]
 	var seen := {_node_key(field.map_id, field.player.gpos): true}
 	for c in cands:
-		if c.kind != "B" or c.dests.is_empty() or _exit_blocked(c.key):
+		if c.kind not in _route_kinds() or c.dests.is_empty() or _exit_blocked(c.key):
 			continue
 		for l in _landings(int(c.eid)):
 			queue.append([int(l[0]), l[1], c])
@@ -766,14 +828,11 @@ func _route_bfs(cands: Array, allow_world: bool, hot := false) -> Variant:
 		var is_world := int(field.maps.get(str(m), {}).get("flags", 0)) & 0x80 != 0
 		if (allow_world or not is_world) and _map_fresh(m, e[1], hot):
 			return e[2]
-		var mi: Dictionary = field.maps.get(str(m), {})
-		var bi := -1
-		for b in mi.get("boxes", []):
-			bi += 1
-			var eid := int(b.event)
-			if _exit_blocked("B%d@%d:%d" % [eid, m, bi]) or not State.trigger_enabled(eid):
+		for x in _map_exits(m):
+			var eid := int(x[1])
+			if _exit_blocked(str(x[0])) or not State.trigger_enabled(eid):
 				continue
-			if not _same_area(m, e[1], Vector3(b.pos[0], b.pos[1], b.pos[2])):
+			if not _same_area(m, e[1], x[2]):
 				continue
 			for l in _landings(eid):
 				if not seen.has(_node_key(int(l[0]), l[1])):
@@ -783,6 +842,21 @@ func _route_bfs(cands: Array, allow_world: bool, hot := false) -> Variant:
 			if _same_area(m, e[1], l[0]) and not seen.has(_node_key(m, l[1])):
 				queue.append([m, l[1], e[2]])
 	return null
+
+
+## 寻路时第一步可以用的候选种类 (苍之涛: 只用事件框; 黑龙的门多是角色, 子类加上 "A")
+func _route_kinds() -> Array:
+	return ["B"]
+
+
+## 寻路时远处地图上的出口 [[候选键, 事件号, 位置], ...] (苍之涛: 事件框)
+func _map_exits(m: int) -> Array:
+	var out: Array = []
+	var bi := -1
+	for b in field.maps.get(str(m), {}).get("boxes", []):
+		bi += 1
+		out.append(["B%d@%d:%d" % [int(b.event), m, bi], int(b.event), Vector3(b.pos[0], b.pos[1], b.pos[2])])
+	return out
 
 
 ## 寻路节点键: 地图 + 连通区 (不知道连通区的只按地图)
@@ -823,9 +897,9 @@ func _process(_dt: float) -> void:
 			_busy_since = now
 	if _busy_since < 0:
 		_busy_since = now
-	elif now - _busy_since > (WATCHDOG * 5 if fighting else WATCHDOG):
+	elif now - _busy_since > (watchdog * 5 if fighting else watchdog):
 		_busy_since = INF
-		_say("WATCHDOG %d 秒不空闲: busy=%s 事件=%s" % [int(WATCHDOG), field.busy,
+		_say("WATCHDOG %d 秒不空闲: busy=%s 事件=%s" % [int(watchdog), field.busy,
 			str(field.vms.map(func(v): return "ev%d 执行中=%s 等待=%s" % [v.eid, str(v.code[v.pc - 1]) if v.pc > 0 else "-", v.wait_info]))])
 		_say("  time_scale=%s paused=%s field_in_tree=%s 帧时间=%.4f" % [Engine.time_scale, get_tree().paused, field.is_inside_tree(), field.get_process_delta_time()])
 		for k in field.dialog.windows:
@@ -1065,7 +1139,7 @@ func _trigger(c: Dictionary, choice: int, travel: bool) -> void:
 		var sp: Vector3 = c.spot
 		where = "box@%d,%d,%d" % [int(sp.x), int(sp.y), int(sp.z)]
 		field.player.set_game_pos(sp)
-		field.run_event(int(c.eid), 0xff01)
+		field.run_event(int(c.get("run_eid", c.eid)), 0xff01)   # run_eid: 黑龙大地图选点, 框事件 ≠ 选中的节点事件 (AutoplaySwd4)
 	await _wait_idle()
 	field.dialog.auto_choice = 0
 	field.dialog.auto_seq = []
@@ -1156,6 +1230,11 @@ func _goal_reached() -> bool:
 				if _effective.has(int(e)):
 					return true
 			return false
+	return _default_goal()
+
+
+## 没给 --ap-goal 时的终点 (苍之涛: 序章结束)
+func _default_goal() -> bool:
 	return field.map_id in [12203, 12406, 12407, 12408, 12409, 12410, 12411, 13001, 13002, 12616]
 
 
@@ -1163,13 +1242,22 @@ func _goal_text() -> String:
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--ap-goal="):
 			return "达到终点 %s, 地图 %s" % [a.substr(10), str(field.maps.get(str(field.map_id), {}).get("name", ""))]
+	return _default_goal_text()
+
+
+func _default_goal_text() -> String:
 	return "到达第二段地图 %s" % str(field.maps.get(str(field.map_id), {}).get("name", ""))
+
+
+## 结束报告里列的主线事件
+func _is_main_event(e: int) -> bool:
+	return e < 150
 
 
 ## 机器人自己的记忆 (去过哪些地图), 跟存档档位走: 下一段 --load 同一档位时接着用
 ## (不然从存档开始时所有地图都算「没去过」, 出口同分乱选, 例 楚国大地图上去了驿站而不是云梦泽)
 func _mem_path(slot: int) -> String:
-	return "user://ap_memory_%d.json" % slot
+	return Game.user_path("ap_memory_%d.json" % slot)
 
 
 func _save_mem(slot: int) -> void:
@@ -1223,7 +1311,7 @@ func _finish(why: String) -> void:
 			field.save_game(int(a.substr(10)))
 			_save_mem(int(a.substr(10)))
 			_say("已存档到 %s" % a.substr(10))
-	var main: Array = field.events_run.keys().filter(func(e): return e < 150)
+	var main: Array = field.events_run.keys().filter(func(e): return _is_main_event(int(e)))
 	main.sort()
 	_say("%s steps=%d progress=%d flags=%d party=%s 主线事件=%s" % [why, steps, progress, State.flags.size(), str(State.party), str(main)])
 	if why.begins_with("STUCK"):
@@ -1235,7 +1323,7 @@ func _finish(why: String) -> void:
 				_say("  附近角色 %d act=%d pos=%s flags=0x%x" % [ac.id, ac.act, str(ac.gpos.round()), ac.flags])
 		for c in _candidates_all():
 			_say("  候选 %s ev%d deps=%s dests=%s 走得到=%s" % [c.key, c.eid, str(_deps(int(c.eid))), str(c.dests), str(_reach_spot(c) != null)])
-	var f := FileAccess.open("user://autoplay_report.txt", FileAccess.WRITE)
+	var f := FileAccess.open(Game.user_path("autoplay_report.txt"), FileAccess.WRITE)
 	if f:
 		f.store_string("\n".join(log_lines))
 	get_tree().quit()

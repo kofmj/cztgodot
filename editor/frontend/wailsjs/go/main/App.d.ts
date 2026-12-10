@@ -44,6 +44,8 @@ export function ListMonsters():Promise<Array<gamedata.Monster>>;
 
 export function ListOpcodes():Promise<Record<string, gamedata.Opcode>>;
 
+export function ListProjectFiles(arg1:project.Project):Promise<Array<project.RawFile>>;
+
 export function ListSkills():Promise<Array<gamedata.Skill>>;
 
 export function NewProject(arg1:string,arg2:project.Manifest):Promise<project.Project>;
@@ -58,8 +60,12 @@ export function PlayTest(arg1:project.Project,arg2:number,arg3:any):Promise<void
 
 export function ReplaceModel(arg1:project.Project,arg2:number,arg3:string):Promise<main.ImportResult>;
 
+export function RevealDir(arg1:string):Promise<void>;
+
 export function RevealInFinder(arg1:string):Promise<void>;
 
 export function SaveProject(arg1:project.Project):Promise<void>;
+
+export function SetGame(arg1:string):Promise<void>;
 
 export function Validate(arg1:project.Project):Promise<Array<project.Issue>>;

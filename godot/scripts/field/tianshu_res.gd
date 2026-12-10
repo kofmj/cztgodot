@@ -604,7 +604,7 @@ func draw_config() -> void:
 	var ids := idle()
 	var n := ids.size()
 	var s := slots_of(house)
-	var cap := int(MenuTianshu.TYPES[int(house.type)][2])
+	var cap := MenuTianshu.house_cap(house)   # 鬼神阵按等级 (+0x130)
 	m._img(BUILD % 0, Vector2(560, 67))
 	m._img(HOUSEP % 1, Vector2(7, 70))
 	m._img(BUILD % 3, Vector2(750, 62))
@@ -729,7 +729,7 @@ func key_config(code: int) -> bool:
 func _place_selected() -> void:
 	var ids := idle()
 	var r: Dictionary = ids[ctop + csel - 1]
-	var cap := int(MenuTianshu.TYPES[int(house.type)][2])
+	var cap := MenuTianshu.house_cap(house)   # 鬼神阵按等级 (+0x130)
 	if slots_of(house).size() < cap:
 		assign(house, r)
 		if ids.size() - 1 - ctop < CROWS:

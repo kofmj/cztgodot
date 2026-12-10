@@ -13,7 +13,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(__file__))
-from wld import parse, world_vertices  # noqa: E402
+from wld import UnsupportedWLD, parse, world_vertices  # noqa: E402
 
 
 GENERIC = set('室内迷宫城镇户外剧情地图战斗前后段日夜景用之国')
@@ -30,7 +30,11 @@ def main(game, maps_json, wld_json, out):
     for f in sorted(os.listdir(os.path.join(game, 'Model'))):
         if not f.upper().endswith('.WLD'):
             continue
-        objs, o = parse(os.path.join(game, 'Model', f))
+        try:
+            objs, o = parse(os.path.join(game, 'Model', f))
+        except UnsupportedWLD as e:
+            print('跳过', e)
+            continue
         hmin = np.array(struct.unpack_from('<3f', o, 0xBC))
         hmax = np.array(struct.unpack_from('<3f', o, 0xCC))
         pts = [world_vertices(ob, 0) for ob in objs if len(ob.verts) and ob.tex >= 0]

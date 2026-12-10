@@ -2,3 +2,9 @@
 [paths]
 game_dir="/你的路径/轩辕剑4外传苍之涛"
 extracted_dir="/你的路径/czt/extracted"
+
+; 《轩辕剑肆·黑龙舞兮云飞扬》(可选, 不玩黑龙可以不写)。game_dir = 黑龙正版目录 (有 SWD4.exe), extracted_dir = 黑龙的提取目录
+; 高清目录自动找 <extracted_dir>_hd / <extracted_dir>_4k
+[paths_swd4]
+game_dir="/你的路径/轩辕剑肆"
+extracted_dir="/你的路径/czt/extracted_swd4"

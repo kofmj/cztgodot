@@ -13,6 +13,7 @@
         u32 帧数 K, K x 64B (3x4 行主序矩阵 + vec4; 局部 Z 朝上 -> 世界 Y 朝上),
         [可选: u32 K + K x nv 个顶点 (逐帧顶点变形), 此时尾部 32B; 否则尾部 36B (未明)]
 """
+import os
 import struct
 from dataclasses import dataclass
 
@@ -32,10 +33,16 @@ class WObject:
     bbox: tuple
 
 
+class UnsupportedWLD(ValueError):
+    """没逆向的 WLD 变体: 0x94 的解压 / 压缩长度都是 0 (黑龙 MAP0100511、MAP02000, 没有地图用它们)"""
+
+
 def load_logical(path):
     b = open(path, 'rb').read()
     assert b[:4] == b'WLD\0', 'not WLD'
     u, c = struct.unpack_from('<II', b, 0x94)
+    if u == 0 and c == 0:
+        raise UnsupportedWLD(os.path.basename(path) + ': 不压缩的 WLD 变体, 格式还没逆向')
     o = lzo1x(b[0x9C:0x9C + c])
     assert len(o) == u
     return o

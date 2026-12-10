@@ -24,6 +24,16 @@ const SCROLL := {13019: Vector2i(261, -248), 12622: Vector2i(248, -155), 12631: 
 
 static var _table: Dictionary = {}
 
+
+## 这部游戏的小地图参数 (GameProfiles minimap; 没写的 = 苍之涛)
+static func mm(k: String, def: Variant) -> Variant:
+	return Game.profile.get("minimap", {}).get(k, def)
+
+
+static func _home() -> Rect2i:
+	var r: Array = mm("rect", [10, 30, 150, 140])
+	return Rect2i(int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+
 var field: Node
 var rect := Rect2i(10, 30, 150, 140)
 var translucent := false
@@ -48,8 +58,9 @@ func _ready() -> void:
 
 ## 0x4680af–0x468225: 进图时窗口回到默认位置, 换上这张图当前楼层的图片, 再按三态设定
 func load_map(mid: int) -> void:
-	rect = Rect2i(10, 30, 150, 140)
-	scroll = SCROLL.get(mid, Vector2i.ZERO)
+	rect = _home()
+	var sc: Dictionary = mm("scroll", {})
+	scroll = Vector2i(int(sc[mid][0]), int(sc[mid][1])) if sc.has(mid) else (SCROLL.get(mid, Vector2i.ZERO) if not Game.profile.has("minimap") else Vector2i.ZERO)
 	_floors = _table.get(str(mid), {})
 	set_floor(State.map_floor)
 	apply_mode()
@@ -57,6 +68,8 @@ func load_map(mid: int) -> void:
 
 ## 事件 set_floor (0x40a00b) / 换图 (0x406e4d)
 func set_floor(f: int) -> void:
+	if not mm("floors", true):
+		f = 1   # 黑龙没有楼层, 永远是动作 1
 	State.map_floor = f
 	var p: String = _floors.get(str(f), "")
 	_tex = Game.load_texture(p) if p != "" else null
@@ -98,6 +111,8 @@ func toggle_translucent() -> void:
 
 
 func _button_at(m: Vector2i) -> int:
+	if not mm("buttons", true):
+		return -1
 	var l := rect.position.x
 	var b := rect.end.y
 	if m.y < b or m.y >= b + 20:
@@ -224,12 +239,17 @@ func _draw_frame() -> void:
 	var l := rect.position.x
 	var t := rect.position.y
 	var b := rect.end.y
-	UiAct.draw(self, ACT, 0, 0, Vector2(l - 3, t - 3))
-	for i in 3:
-		if not _hover[i]:
-			UiAct.draw(self, ACT, 3 + i, 0, Vector2(l + 5 + 20 * i, b - 2))
-	UiAct.draw_sprite(self, UiAct.frame(ACT, 1, 0), Vector2(l + 0x91, t + 0x93), 0.0, _gear)
-	var needle: float = 180.0 - field.cam.ang.y
+	var act := int(mm("act", ACT))
+	var fo: Array = mm("frame_off", [-3, -3])
+	UiAct.draw(self, act, 0, 0, Vector2(l + fo[0], t + fo[1]))
+	if mm("buttons", true):
+		for i in 3:
+			if not _hover[i]:
+				UiAct.draw(self, act, 3 + i, 0, Vector2(l + 5 + 20 * i, b - 2))
+	var go: Array = mm("gear_off", [0x91, 0x93])
+	UiAct.draw_sprite(self, UiAct.frame(act, 1, 0), Vector2(l + go[0], t + go[1]), 0.0, _gear)
+	var needle: float = float(mm("needle_base", 180.0)) - field.cam.ang.y
 	if needle >= 360.0:
 		needle = 0.0
-	UiAct.draw_sprite(self, UiAct.frame(ACT, 2, 0), Vector2(l + 0x91, t + 0x94), 0.0, needle)
+	var no: Array = mm("needle_off", [0x91, 0x94])
+	UiAct.draw_sprite(self, UiAct.frame(act, 2, 0), Vector2(l + no[0], t + no[1]), 0.0, needle)

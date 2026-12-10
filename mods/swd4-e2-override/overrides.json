@@ -1,0 +1,25 @@
+{
+  "2174": [
+    [0, "script_begin"],
+    [2, "set_flag", 8080],
+    [4, "reset_move_speed"],
+    [6, "set_pose", 1, 0],
+    [8, "set_caption", 2174],
+    [10, "window_color", 150, 10, 10, 10],
+    [12, "text_char_spacing", 2],
+    [14, "text_line_spacing", 5],
+    [16, "text", 2174, 0, 0, 0, 0, 0, 6, 0, 0, 8192, "（方案改过的台词）听说鲁班遗迹里有宝贝，咱们改天再去吧。"],
+    [18, "wait_text", 2174],
+    [20, "set_caption", 2175],
+    [22, "window_color", 150, 10, 10, 10],
+    [24, "text_char_spacing", 2],
+    [26, "text_line_spacing", 5],
+    [28, "text", 2175, 0, 0, 0, 0, 0, 6, 0, 0, 8192, "好啊，改天再说。"],
+    [30, "wait_text", 2175],
+    [32, "set_flag", "@flag:1"],
+    [34, "reset_move_speed"],
+    [36, "clear_flag", 8080],
+    [38, "script_end"],
+    [40, "end"]
+  ]
+}

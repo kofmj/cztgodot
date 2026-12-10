@@ -43,6 +43,16 @@ MOVES = {0x000E: ('target', 'run', 0x1C), 0x0051: ('point', 'run', 0x1C), 0x008D
 EFFECTS = {0x0002: 'targets', 0x0003: 'to_targets', 0x0006: 'targets', 0x0007: 'caster', 0x0008: 'to_targets',
            0x000C: 'caster'}
 HITS = {0x0016, 0x008B}
+# 黑龙 (SWD4.exe ATK 解释器 0x46cb80) 专有的跳转指令, 按 tools/battle_vm_swd4.json 的指令名认 (苍之涛表里没有这些名字, 输出不变):
+#   0x01 goto (0x46cc50): 无条件跳到 字段 + rel
+#   0x43 (0x46fc62): ctx+0x20 = 第一个目标, 其记录 +0xf9 (ObjData 键 0x514 / 0x803, unit+0xe69 → 0x461090) == 1 则跳
+#   0x47 / 0x48 (0x46fde8 / 0x46fe42): 施术者 0x45f580 取到属性节点且节点 +0x145 (buf+0x31) == 1 / == 0 则跳; 取不到都不跳
+#   0x52 (0x4701cf): 施术者 +0x187c (0x4578d0, 客串友军) == 1 则跳; 否则 +6 并让出本帧
+SWD4_JUMPS = {'goto': {'t': 'goto'},
+              'if_caster_461090_goto': {'t': 'branch', 'who': 'target', 'cond': 'f9'},
+              'if_caster_info_b35_goto': {'t': 'branch', 'who': 'caster', 'cond': 'res31_1'},
+              'if_caster_info_b35_zero_goto': {'t': 'branch', 'who': 'caster', 'cond': 'res31_0'},
+              'if_caster_187c_goto': {'t': 'branch', 'who': 'caster', 'cond': 'guest', 'yield': True}}
 FPS = 35.0  # 游戏逻辑帧率 (事件指令 0x88: 帧时间 1000/35 ms), ACT 播放表每项一帧
 
 
@@ -78,6 +88,8 @@ def steps_of(d, ins, start=0):
     fig = False         # 0x70 set_actor_mode 1: 施术者是云狐时, 之后的指令以车芸本体为执行者 ([0x907964], [0x925b48])
     jumps = []
     actor = None        # 0x8e / 0x8f: 换执行者 ([0x907964]=2, [0x925b48]=槽)
+    sw_fresh = True     # 黑龙 0x06 / 0x07: 上一条粒子之后有没有新的 0x34 偏移 (运行时补跳过时没清的偏移用)
+    at_caster = False   # 黑龙 0x4b (0x46ff53): [0x96a618] = 1 → 下一条 0x02 的特效位置取施术者 (0x46cd0f / 0x46ced7), 放完清 0 (0x46d032)
     for p, op, q in ins:
         if p < start:
             continue
@@ -90,6 +102,60 @@ def steps_of(d, ins, start=0):
             continue
         e = ops.get('0x%04x' % op, {})
         a = operands(d, p, e.get('types', ''))
+        name = e.get('name', '')
+        if name in SWD4_JUMPS:
+            tgt = [t for _, t in battle_jumps(d, p, q, e)]
+            st = dict(SWD4_JUMPS[name], to=None)
+            steps.append(st)
+            jumps.append((st, tgt[0] if tgt else q))
+            continue
+        if name == 'wait_mark_any':
+            # 黑龙 0x10 (0x46dfeb): 等 [0x969290] 任一位 0x10000000 / 0x80000000 / 0x40000000 (动作的 g / d / e 记号) 置位, 然后整个清 0
+            steps.append({'t': 'wait_mark', 'mark': 'any'})
+            continue
+        if name == 'recall_guards':
+            # 黑龙 0x4e (0x46ffdd → 0x46aea0): 收回全部护驾 (苍之涛同号叫 call_4457ca, 数据里没用, 不受影响), 同帧继续
+            steps.append({'t': 'recall_guards'})
+            continue
+        if name == 'set_96a618':
+            at_caster = True
+            steps.append({'t': 'tick'})   # +2 后让出本帧
+            continue
+        if name == 'wait_4c1b40':
+            # 黑龙 0x4d (0x46ff9d → 0x4c1b40(w2, w4, 0)): 等特效 (编号, 子号) 的节点 +0x1e8 == 1 再清 0 ——
+            # +0x1e8 由特效播到 d / e 记号时置位 (0x4c0da2 / 0x4c0e08, 同时结算 0x4691a0)
+            steps.append({'t': 'wait_fx_hit', 'id': a[0], 'sub': a[1]})
+            continue
+        if name == 'set_afterimage' and e.get('types') == 'www':
+            # 黑龙 0x36 (0x46f187 → 0x45c920): w2 == 1 时 unit+0x18a5 = w4、+0x18a6 = w6, 否则两个都清 0 (绘制端未逆向)
+            steps.append({'t': 'afterimage4', 'on': a[0] == 1, 'v': [a[1], a[2]]})
+            continue
+        if name in ('sw_particle_at_targets', 'sw_particle_at_caster'):
+            # 黑龙 0x06 / 0x07 (0x46d38b / 0x46d756): 粒子系统 (Effect.dat), 不是 ACT 特效 —— 以前当 effect 导出, 3024 (墨家拳拳影) 被当成
+            # all_item 第 24 号物品卡片, 3000 (普攻命中火花) 找不到。偏移用后清 0 (0x46d725 / 0x46d88b); 0x06 被 [0x969c14] 跳过时不清,
+            # 由运行时接着给下一条 (fresh = 中间有没有新的 0x34)
+            at = 'caster' if name == 'sw_particle_at_caster' else ('field' if single else 'targets')
+            st = {'t': 'particle', 'id': a[0], 'at': at, 'offset': list(offset), 'fresh': sw_fresh}
+            if a[1] or a[2]:
+                st['e6'], st['e8'] = a[1], a[2]
+            steps.append(st)
+            offset = [0, 0, 0]
+            sw_fresh = False
+            continue
+        if name == 'sw_particle_attach_caster':
+            steps.append({'t': 'particle_attach', 'id': a[0], 'slot': a[1]})   # 0x46e074: 挂在施术者挂点 marker(槽+1), 同帧继续
+            continue
+        if name == 'sw_particle_detach_caster':
+            steps.append({'t': 'particle_detach', 'slot': a[0]})   # 0x45c640: 停发射、槽清 0, 本帧结束
+            continue
+        if name == 'sw_particle_keep_y':
+            steps.append({'t': 'particle_keep_y'})   # 0x470062: [0x96a624] = 1, 本帧结束
+            continue
+        if name == 'sw_wait_pose_end':
+            steps.append({'t': 'wait_pose_end'})     # 0x46e2d7: 等施术者当前动作播到结束标记 (+0xd4 位 0)
+            continue
+        if op == 0x0034 and name:
+            sw_fresh = True
         if op == 0x0070:
             fig = bool(a[0])
             continue
@@ -160,6 +226,9 @@ def steps_of(d, ins, start=0):
             if op == 0x0002 and single:
                 st['at'] = 'field'
                 single = False
+            if op == 0x0002 and at_caster:
+                st['at'] = 'caster4'
+                at_caster = False
             if op == 0x0002 and face and st['at'] == 'targets':
                 st['offset'] = [0, 0, 0]  # 0x448cf5: 带 0x4c 时偏移清零, 朝向改为施术者→目标
             if op == 0x0003:

@@ -37,6 +37,8 @@ var end_hide_panel := false     # [0x9253ac]: 胜利 (0x442d95) / 战败 (0x4431
 var hud_panel := true            # [0x4e38a0]: 下方我方状态栏是否显示 (0x45108a); 写入点逆向中, 暂只接 FIGTALK 0x7e4
 var story := false   # 剧情战 (事件 start_battle 开的): 不能收化
 var locked := false              # FIGTALK lock_battle
+var _fv := false     # FIGTALK 0x96 / 0x97 置过: 敌方倒下数 = 敌方总数 → 胜利判定成立 (敌人并没有被打倒)
+var _fv2 := false    # 0x10000000 (只有 0x97 置): 胜利姿势换成 0xf (苍之涛) / 0x16 (黑龙)、不掷掉落
 var acting := false              # 有单位在行动 (含指令菜单)
 var actions_done := 0            # 已完成的行动数 (run_battle_turns 用)
 var music := 0
@@ -88,6 +90,9 @@ static func obj(id: int) -> Dictionary:
 	var r: Dictionary = db.objs.get(str(id), {})
 	# 存档里有 mod 物品, 但那个 mod 没启用 / 已卸载: 当剧情类「失效物品」(不能用、卖价 0), 重新启用 mod 就恢复
 	if r.is_empty() and id >= Mods.ITEM_BASE and id < Mods.ITEM_BASE + 10000 * 256:
+		if State.is_swd4():   # 黑龙剧情物品是 sub 205 (物品页签表 0x52ac8c); x7d5[3] = 1 → 菜单不能用 (0x4bd8b8)、205 不能丢 (0x4bed30), 形同原版 4101
+			return {"name": "失效物品", "name_tc": "失效物品", "kind": 2, "sub": 205, "price": 0, "locked": 1, "flags": 4, "x7d5": [0, 0, 0, 1],
+				"x898": 1, "desc": "来自没有启用的创意工坊 mod，启用后恢复。", "note": "失效物品"}
 		return {"name": "失效物品", "sub": 210, "price": 0, "sellable": 0, "desc": "来自没有启用的创意工坊 mod，启用后恢复。"}
 	return r
 
@@ -144,6 +149,12 @@ func _build_view() -> void:
 	var bg := ColorRect.new()
 	bg.color = Color.BLACK
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	# 黑底不接鼠标。默认 MOUSE_FILTER_STOP 时整屏的左键都被它吃掉, 传不到 _unhandled_input:
+	# FIGTALK 选项提示框 (0x465656 左键在按钮矩形里确认)、退驾确认点不了, 对白也点不动 (用户反馈: 井陉树精
+	# 树精「是 / 否」选项鼠标选不了, 卡死)。
+	# 黑龙同样: 战斗对白框 / 选项按钮 (FIGTALK 8 / 17 / 24 的 text %B + menu_switch) 走同一个 Dialog, 原版对话框输入 0x48bca0
+	# 左键翻页 (0x48bd36)、选项输入 0x48d380 左键在按钮里确认 (0x48d42c), 和苍之涛一样
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vlayer.add_child(bg)
 	_w = SubViewport.new()
 	_w.own_world_3d = true
@@ -184,11 +195,22 @@ func _build_view() -> void:
 	_w.add_child(_cam3d)
 	Enhance.add_dof(_cam3d, 14.0)   # 画面增强: 景深 (战斗镜头焦点约在战场中央)
 	cam = OrigCamera.new(_cam3d)
+	_env = env
+	_load_bf_scene()
+
+
+var _env: Environment
+var _bf_scene_nodes: Array = []   # 当前战场场景的节点 (WLD 模型、地面碰撞、画面增强的地图层); FIGTALK 0x9a 换波时整组换掉
+
+
+## 载入战场场景 (0x44c51d 读战场记录 → 0x4146bb 载 WLD; 场景 ACT 0x907f68 = 记录 +0x27a / +0x27c)。开战 0x43fd88 和换波 0x4459b4 都走这一段
+func _load_bf_scene() -> void:
 	if bf.get("scene"):
 		_load_bf_floor.call_deferred()
 		var st := Game.load_glb("scenes/%s.glb" % bf.scene)
 		if st:
 			_world.add_child(st)
+			_bf_scene_nodes.append(st)
 			unshade(st, true, true)
 			for mi in st.find_children("*", "MeshInstance3D", true, false):
 				for s in (mi as MeshInstance3D).get_surface_override_material_count():
@@ -198,9 +220,10 @@ func _build_view() -> void:
 			Enhance.light_world(st)
 			_setup_bf_anim(st, str(bf.scene))
 			if field and field.get("map_info") != null:
-				var mo := Enhance.setup_map(_world, env, int(field.map_id), field.map_info, null)
+				var mo := Enhance.setup_map(_world, _env, int(field.map_id), field.map_info, null)
 				if mo:
 					mo.position = Vector3(0, 1.5, 0)   # 战场中心   # 背面剔除 (原版 D3D): 镜头常在墙外, 从外面看墙应透明
+					_bf_scene_nodes.append(mo)
 
 
 ## 战场场景动画 (逆向确认): 和地图同一个场景 ACT 播放器 0x41d1e3, 每个战斗逻辑拍 (0x4411fa → 0x4422ad) 执行一个 AP,
@@ -523,6 +546,20 @@ const READY_POSE := 0x32      # 开指令环时的备战动作 (0x431787(0x32))
 const VICTORY_POSE := 0x23    # 胜利动作 (0x443142)
 
 
+## 站姿动作号 (黑龙 BattleSwd4 覆盖: 待机 0x18 / 受击 0x1b / 胜利 0x22)
+func idle_pose() -> int:
+	return IDLE_POSE
+
+
+## 受击动作 (0x43b843): 25 (0x19); 防御中 24 (0x18)。< 0 = 不播受击动作
+func hurt_pose(t: BattleUnit) -> int:
+	return 24 if (t.defending and t.actor.has_pose(24)) else 25
+
+
+func victory_pose() -> int:
+	return VICTORY_POSE
+
+
 ## 状态染色 (0x432a6a, 车芸本体除外): 毒 (0x4) 1E A0 00, 石化 (0x10) 64 64 64, 咒封 (0x20) 00 BE E6, 按这个先后取第一个
 func _status_tints() -> void:
 	for u in units:
@@ -577,10 +614,10 @@ func _to_idle(a: FieldActor, dying := false) -> void:
 			if a.pose_tick >= a.pose_len - 1:
 				a.play(DYING_LOOP)   # 循不循环看动作本身: 云狐 42 循环 (带机关声), 车芸本体 42 不循环, 播完停在末帧
 			return
-		if a.pose in [0, 12, READY_POSE, IDLE_POSE] or (not a.pose_loop and a.pose_tick >= a.pose_len):
+		if a.pose in [0, 12, READY_POSE, idle_pose()] or (not a.pose_loop and a.pose_tick >= a.pose_len):
 			a.play(DYING_IN)
 		return
-	var q := IDLE_POSE if a.has_pose(IDLE_POSE) else 0
+	var q := idle_pose() if a.has_pose(idle_pose()) else 0
 	if a.pose == q:
 		return
 	# 站立 0 / 指令环备战 50 (循环) 在不行动时回到待机; 其它循环动作 (防御、状态动作…) 保持; 不循环的播完才回
@@ -689,6 +726,7 @@ func _release_chant(u: BattleUnit) -> void:
 			if ts.is_empty():
 				ts = u.chant_targets.slice(0, 1)
 	_message(str(r.get("name", "")))
+	_combo_mark()   # 吟咒放出 (0x439fd5 → 状态 0xa)
 	await _run_atk(u, ts, r, u.chant_atk, false)
 
 
@@ -749,6 +787,7 @@ func _take_turn(u: BattleUnit) -> void:
 	active = u
 	u.defending = false
 	u.actions_taken += 1
+	_combo_rec = -2
 	if viewer:
 		u.gauge = 0   # 技能观看器: 谁都不自己行动
 	elif skill_testing:
@@ -770,9 +809,58 @@ func _take_turn(u: BattleUnit) -> void:
 	_cur_target = null
 	_guards_hide()
 	hud_panel = true   # 0x4413da: 行动结束
+	if _combo_rec != -2:
+		_combo_step(u, _combo_rec)
+	await _combo_fire(u)   # 0x4413ef
 	_check_end()
 	active = null
 	acting = false
+
+
+# ---------------- 大山现形连招 (0x439c59 / 0x439cd3, 逆向确认) ----------------
+
+## 单位每次进出招状态 (0x431aa3 的状态 1 攻击 / 3 防御 / 6–13 技能类 / 14 物品 / 15–29 法宝 / 0x11 / 0x20) 都用这次的记录号推进 +0x1b7c:
+## 0 →(魑魅拳 6701) 1 →(飞奔腿 6717) 2 →(魍魉足 6705) 3 →(阎罗指 6707) 4 →(凝神定心 6715) 5; 不是下一招就回 0。
+## 逃跑失败 (0x4421c3 → 状态 0)、不能行动的回合不进这些状态, 不动计数 (_combo_rec 保持 −2)。
+## 这里在行动结束时按本次行动的记录号推一次 (原版在行动开始时推, 触发检查在行动结束, 次序等价)
+const COMBO_SEQ := [6701, 6717, 6705, 6707, 6715]
+const COMBO_SKILL := 6721   # 大山现形 (0x1a41)
+var _combo_rec := -2        # 本次行动的记录号; −1 = 进了出招状态但不是技能记录 (攻击 / 防御 / 物品 …); −2 = 没进出招状态
+
+
+func _combo_mark(id := -1) -> void:
+	if _combo_rec == -2 or id >= 0:
+		_combo_rec = id
+
+
+func _combo_step(u: BattleUnit, id: int) -> void:
+	u.combo = u.combo + 1 if u.combo < COMBO_SEQ.size() and id == COMBO_SEQ[u.combo] else 0
+
+
+## 行动结束 (0x4413ef → 0x439cd3): 行动者 +0x1b7c ≥ 5 → 清 0; 收集活着的敌人 (单位 6.. 里不带 0x10、没倒下的), 一个都没有就不放;
+## 否则把大山现形记录装进行动者、进状态 0xa (提示招式名, 不扣消耗: 扣消耗的 0x4346e5 只在玩家指令路径 0x450554 上) 并对这些敌人放招 (0x446e0d)。
+## 桓远之 (队员记录 0xbce688 = 0xbcda90 + 0x5fc·2) 的技能表里还没有大山现形 → 加进去, 提示「%s学到法术【%s】」(400, 400) 盖掉招式名
+func _combo_fire(u: BattleUnit) -> void:
+	if u.combo < COMBO_SEQ.size():
+		return
+	u.combo = 0
+	var ts := alive(false)
+	if ts.is_empty():
+		return
+	var r := obj(COMBO_SKILL)
+	var learned: Array = State.skills.get(3, [])
+	var msg := str(r.get("name", ""))
+	var y := 80.0
+	if not learned.has(COMBO_SKILL):
+		learned.append(COMBO_SKILL)
+		State.skills[3] = learned
+		msg = "%s学到法术【%s】" % [str(obj(3).get("name", "")), msg]
+		y = 400.0
+	if u.party and int(r.get("sub", 0)) in PANEL_HIDE_SUBS:
+		hud_panel = false
+	_message(msg, y)
+	await _run_atk(u, ts, r, int(r.get("atk_id", 0)), false)
+	hud_panel = true
 
 
 # ---------------- 我方指令 ----------------
@@ -864,6 +952,11 @@ func _end_turn_cam() -> void:
 	cam.set_distance(float(_saved_cam.get("dt", cam.dt)))
 
 
+## 招式开始前 (黑龙覆盖: 我方下指令后先恢复镜头 0x468d20)
+func _before_atk(_u: BattleUnit) -> void:
+	pass
+
+
 func _restore_cam() -> void:
 	for ch in 3:
 		cam.set_mode(ch, 3)
@@ -914,14 +1007,21 @@ func _player_turn_body(u: BattleUnit) -> void:
 	for fa in OS.get_cmdline_user_args():   # 调试: --force-cmd=artifact:ID 直接用法宝 (不看装备)
 		if fa.begins_with("--force-cmd=artifact:") and not dead and u.member == (int(fa.get_slice(":", 2)) if fa.get_slice_count(":") > 2 else 1):   # …:ID[:队员]
 			if await _use_artifact(u, int(fa.get_slice(":", 1))):
+				_combo_mark()
 				return
 	if m == 3 and not dead:   # 调试: --force-cmd=capture / summon 让桓远之直接收化 / 召护驾
 		for fa in OS.get_cmdline_user_args():
 			if fa == "--force-cmd=capture" and await _capture(u):
+				_combo_mark()
 				return
 			if fa == "--force-cmd=summon" and await _summon(u):
+				_combo_mark()
 				return
 	while true:
+		if hud.want_escape:   # 选指令中途按了逃跑: 原版当场执行 (0x44ee8f), 以前要等到下一个我方回合才逃, 玩家看着像「打着打着突然退出战斗」
+			hud.want_escape = false
+			await _try_escape(u)
+			return
 		if hud.auto and not Game.demo and not test_auto() and not u.dead:   # 选指令中途按了自动 (指令环 / 清单 / 选目标都会退回这里)
 			await _player_auto(u)
 			return
@@ -950,10 +1050,12 @@ func _player_turn_body(u: BattleUnit) -> void:
 					continue
 				if m == 3 and c2 == 2:
 					if await _capture(u):
+						_combo_mark()
 						return
 					continue
 				if m == 3 and c2 == 3:
 					if await _summon(u):
+						_combo_mark()
 						return
 					continue
 				var subs: Array = SKILL_SUBS[c2]
@@ -968,6 +1070,7 @@ func _player_turn_body(u: BattleUnit) -> void:
 				if ts == null:
 					continue
 				_pay(u, r)
+				_combo_mark(int(sk))
 				await _do_action(u, r, ts if ts is Array else [ts])
 				return
 			3:
@@ -979,6 +1082,7 @@ func _player_turn_body(u: BattleUnit) -> void:
 					continue
 				if c3 >= 2:
 					if await _use_artifact(u, int(fb[c3 - 2])):
+						_combo_mark()
 						return
 					continue
 				var pages2: Array = []
@@ -1130,23 +1234,13 @@ func _capture(u: BattleUnit) -> bool:
 
 # ---------------- 护驾 (指令 12, 0x44fe7c / 0x441b15; 记录 0xa7ffe0 = 鬼神阵位置 0 的居民 + 后备加成) ----------------
 
-## 第 k 座鬼神阵 (类型 9, 最多 2 座) 的护驾记录: 主护驾 = 位置 0 的居民, 位置 1–4 的后备按比例加到主护驾 (0x4a54c7)
+## 第 k 座鬼神阵 (类型 9, 最多 2 座) 的护驾记录 (0x4a54c7, 见 TianshuGuard.guard_record):
+## 主护驾 = 第 0 格 (位置 1) 的居民, 第 1–4 格的后备每只各自整除后再加 (以前是先加总再除, 后备多时差 1–2 点)
 func guard_rec(k: int) -> Dictionary:
 	var hs := State.ts_houses.filter(func(h): return int(h.type) == 9)
 	if k >= hs.size():
 		return {}
-	var sl: Array = hs[k].get("slots", [])
-	if sl.is_empty():
-		return {}
-	var r := obj(int(sl[0])).duplicate(true)
-	r["_id"] = int(sl[0])
-	var div := {"hp": 4, "mp": 4, "sp": 4, "atk": 10, "def": 12, "matk": 24, "mdef": 15}   # 速度加成原版写错字段, 不生效
-	for key in div:
-		var add := 0
-		for i in range(1, sl.size()):
-			add += int(obj(int(sl[i])).get(key, 0))
-		r[key] = int(r.get(key, 0)) + add / int(div[key])
-	return r
+	return TianshuGuard.guard_record(hs[k], obj)
 
 
 var _guard_out := {}   # 鬼神阵序号 → 场上的护驾单位
@@ -1466,7 +1560,7 @@ func _guards_hide() -> void:
 ## 单行提示框 0x466f7d (版式见 Dialog.tip_layout)。带 %B 选项时 (0x4649cf / 0x465656):
 ##   鼠标进入按钮判定矩形 → 选中 (换了就播 0x201); 左键在矩形里确认; ←/↑ 选上一个、→/↓ 选下一个 (到头不循环, 照样播 0x201);
 ##   Enter / 空格 / 小键盘 Enter 确认; 默认选第 0 项。有选项时计时暂停 (选完才继续), 没选项时到时自动关
-## 未实现: 取消键在 [0x9f2e90] = 0 时等于选第 0 项 (该标志战斗里的取值未查), 先忽略取消键
+## 取消键见 _talkmsg_cancel。左键走 _unhandled_input, 战斗画面的黑底必须不接鼠标 (_build_view), 否则点击被 GUI 吃掉
 var _tm := {}   # {text, center, sel, nbtn, left (秒), answer, rects}
 
 
@@ -1477,15 +1571,36 @@ func _talkmsg(text: String, center: Vector2, secs: float, rects: Array = []) -> 
 	_msg.queue_redraw()
 
 
+## 提示框用的鼠标位置 (800×600 界面坐标); 测试可以用 dbg_mouse 代替真实鼠标 (后台窗口的鼠标停在屏幕外)
+var dbg_mouse: Variant = null
+## 测试用: FIGTALK if_random_goto 的骰子固定成这个值 (−1 = 照常随机); 黑龙带选项的战斗剧情 (FIGTALK 8 / 17 / 24) 都是随机触发
+static var dbg_roll := -1
+
+
+func _tm_mouse() -> Vector2:
+	return dbg_mouse if dbg_mouse != null else _msg.get_local_mouse_position()
+
+
 func _talkmsg_tick(delta: float) -> void:
+	_talkmsg_tick_box(delta)
+	# 0x44d227 (黑龙 0x4725e4): 战斗每帧 (0x44cc2b → 0x44d1d1, 在选项输入之后) 键盘模式下按住左 / 右键就退出键盘模式。
+	# 所以键盘模式时第一下点击本身不算 (选项输入已经跑过), 下一帧起悬停生效, 要再点一次才确认
+	if Game.kb_mode and (Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)):
+		if OS.get_cmdline_user_args().has("--trace-kb"):
+			print("KBDIAG clear-btn t=%.3f" % (Time.get_ticks_msec() / 1000.0))
+		Game.kb_mode = false
+
+
+func _talkmsg_tick_box(delta: float) -> void:
 	if _tm.is_empty():
 		return
 	if int(_tm.nbtn) > 0 and int(_tm.answer) < 0:
-		var mp := _msg.get_local_mouse_position()
-		for k in (_tm.rects as Array).size():
-			if (_tm.rects[k] as Rect2).has_point(mp) and int(_tm.sel) != k:
-				_tm.sel = k
-				Game.play_sound(0x201)
+		if not Game.kb_mode:   # 键盘模式 [0xafdc4c] 时不看鼠标 (0x465679; 退驾的 0x44d5cb 也只在清掉键盘模式后才跑)
+			var mp := _tm_mouse()
+			for k in (_tm.rects as Array).size():
+				if (_tm.rects[k] as Rect2).has_point(mp) and int(_tm.sel) != k:
+					_tm.sel = k
+					Game.play_sound(0x201)
 		_msg.queue_redraw()
 		return
 	_tm.left = float(_tm.left) - delta
@@ -1497,26 +1612,36 @@ func _talkmsg_tick(delta: float) -> void:
 func _talkmsg_input(e: InputEvent) -> bool:
 	if _tm.is_empty() or int(_tm.nbtn) == 0 or int(_tm.answer) >= 0:
 		return false
+	# 键盘模式 Game.kb_mode ([0xafdc4c]) 时左键 / 右键都不看 (0x465660 跳过整个鼠标分支); 方向键、键盘确认 / 取消把它置 1。
+	# 退驾确认例外: 战斗状态 0xb 另有写死的鼠标判定 0x44d5cb, 在 0x44d1d1 里清掉键盘模式后同一帧就处理左键, 所以照常确认;
+	# 退驾时右键在键盘模式下的走向 (战斗取消 0x44e3b0 是否照跑) 没查, 保持原样 (照常取消)
+	var kb := Game.kb_mode and not bool(_tm.get("dismiss", false))
 	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
-		for k in (_tm.rects as Array).size():
-			if (_tm.rects[k] as Rect2).has_point(_msg.get_local_mouse_position()):
-				_tm.answer = k
+		if not kb:
+			for k in (_tm.rects as Array).size():
+				if (_tm.rects[k] as Rect2).has_point(_tm_mouse()):
+					_tm.answer = k
 		return true
 	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_RIGHT:
-		_talkmsg_cancel()
+		if not kb:
+			_talkmsg_cancel()
 		return true
 	if e is InputEventKey and e.pressed and not e.echo:
 		match e.keycode:
 			KEY_ESCAPE, KEY_CTRL:
+				Game.kb_mode = true   # 0x465896
 				_talkmsg_cancel()
 			KEY_LEFT, KEY_UP:
 				_tm.sel = maxi(int(_tm.sel) - 1, 0)
 				Game.play_sound(0x201)
+				Game.kb_mode = true   # 0x4657ab / 0x465725
 			KEY_RIGHT, KEY_DOWN:
 				_tm.sel = mini(int(_tm.sel) + 1, int(_tm.nbtn) - 1)
 				Game.play_sound(0x201)
+				Game.kb_mode = true   # 0x4657f3 / 0x46576d
 			KEY_ENTER, KEY_SPACE, KEY_KP_ENTER:
 				_tm.answer = int(_tm.sel)
+				Game.kb_mode = true   # 0x465846
 		_msg.queue_redraw()
 		return true
 	return false
@@ -1626,26 +1751,13 @@ func _guard_leave(g: BattleUnit) -> void:
 	units[units.find(g)] = null
 
 
-## 护驾阵亡 (0x442738 → 0x4b132f): 从鬼神阵位置 0 和居民链表里永久删除, 后备前移补上
+## 护驾阵亡 (0x442738 → 0x43ea82 → 0x4b132f): 从鬼神阵和居民链表里永久删除; 按原版先递补 (0x4a8033) 再往前挪 (0x4a7fe0),
+## 位置号跟着格子走 (以前是后一只直接顶上)
 func _guard_down(g: BattleUnit) -> void:
 	_guard_out.erase(g.guard_k)
 	var hs := State.ts_houses.filter(func(h): return int(h.type) == 9)
-	var seq := -1
 	if g.guard_k < hs.size():
-		var sl: Array = hs[g.guard_k].get("slots", [])
-		if sl.size() and int(sl[0]) == g.id:
-			sl.remove_at(0)
-			hs[g.guard_k].slots = sl
-			seq = int(hs[g.guard_k].seq)
-	# 删的是住在这座鬼神阵里的那一个 (同种居民可能有好几个, 别删到住在别的房舍里的)
-	var victim: Variant = null
-	for r in State.ts_residents:
-		if int(r.id) == g.id and (victim == null or int(r.house) == seq):
-			victim = r
-			if int(r.house) == seq:
-				break
-	if victim != null:
-		State.ts_residents.erase(victim)
+		TianshuGuard.guard_down(hs[g.guard_k])
 	State.guard_hp.erase(str(g.id))
 	# 护驾死亡 (状态 0x35 子状态 0 就返回, 调用方马上 0x43203e → 0x434947(1, 0x19)): 从当前不透明度每帧 −25 淡出;
 	# 原版没有「阵亡」提示 (以前那条是自己加的)
@@ -1678,8 +1790,8 @@ func _update_decoys() -> void:
 		if want and u.decoy == null:
 			var off := Vector3(75, 0, 100) if u.party else Vector3(-75, 0, -100)
 			u.decoy = _make_actor(u.actor.id, u.actor.gpos + off, 180.0 if u.party else 0.0)
-			if u.decoy.has_pose(IDLE_POSE):
-				u.decoy.play(IDLE_POSE, true)
+			if u.decoy.has_pose(idle_pose()):
+				u.decoy.play(idle_pose(), true)
 			if _decoy_shader == null:
 				_decoy_shader = Shader.new()
 				_decoy_shader.code = """shader_type spatial;
@@ -1844,8 +1956,8 @@ func _move_unit_ticks(mu: BattleUnit, to: Vector3, speed: float) -> void:
 	mu.moving = false
 	if is_instance_valid(mu.actor):
 		mu.home = mu.actor.gpos
-		if mu.actor.has_pose(IDLE_POSE):
-			mu.actor.play(IDLE_POSE)
+		if mu.actor.has_pose(idle_pose()):
+			mu.actor.play(idle_pose())
 
 
 ## ATK 0x86 变身 (四首变化、雪猛 变身…, exe 0x43b05e 逆向确认): 换成新的 ObjDATA 记录和模型;
@@ -1915,9 +2027,10 @@ var swim := {}   # 给 HUD 画: sub, value, t (子状态内的帧数)
 ##   2 (开始 / F1 重置): 清消息, 音效 0x275, 记开始时间 (真实时间), 音乐 199; 洗牌 for i: r = rand(100+i) % 12 交换格 i / r;
 ##     再给每格的图块随机朝向 rand(40) & 3; 光标 0 → 3
 ##   3: 计时 (秒, 没有时限); 左键 / 确认后判定胜利 = 每格 i 都是图块 i 且朝向 0 → 光标 −1, 音效 0x210, 「挑战成功！！」(400,250) → 4
-##   4: ≤ 20 秒置旗标 3336, 否则 3337 → 5..0x3f 显示最终时间 59 帧 → 0x40 战斗结算结束 (F2 放弃直接到 0x40, 不置旗标)
+##   4: ≤ 20 秒置旗标 3336, 否则 3337 (这里放宽成 PUZZLE_FAST_SECS = 60 秒, 用户要求, 非原版) → 5..0x3f 显示最终时间 59 帧 → 0x40 战斗结算结束 (F2 放弃直接到 0x40, 不置旗标)
 ## 原版的缺陷: 拿着图块按 F1 时洗牌会把「空」也洗进去并越界写旋转值; 这里跳过空格的旋转值 (不越界), 手上的图块保留
 var puzzle := {}
+const PUZZLE_FAST_SECS := 60   # 拼图「快速完成」线: 原版 20 秒 (0x453a5e), 用户要求改成 60 秒
 
 
 func _puzzle_start() -> void:
@@ -1969,7 +2082,7 @@ func _puzzle_tick() -> void:
 			z.secs = (Time.get_ticks_msec() - int(z.t0)) / 1000
 		4:
 			z.secs = (Time.get_ticks_msec() - int(z.t0)) / 1000
-			State.set_flag(3336 if int(z.secs) <= 20 else 3337)
+			State.set_flag(3336 if int(z.secs) <= PUZZLE_FAST_SECS else 3337)
 			z.sub = 5
 		0x40:
 			puzzle = {}
@@ -2340,8 +2453,8 @@ func _aura_tick() -> void:
 ## ATK 0x88 (0x44c060): 结束施术者行动 —— 0x43203e 复位 (待机 14、朝向复位、行动条清零)
 func end_action(u: BattleUnit) -> void:
 	if u.actor:
-		if u.actor.has_pose(IDLE_POSE):
-			u.actor.play(IDLE_POSE)
+		if u.actor.has_pose(idle_pose()):
+			u.actor.play(idle_pose())
 		u.actor.set_facing(180.0 if u.party else 0.0)
 	u.gauge = 0
 
@@ -2537,6 +2650,7 @@ func _load_bf_floor() -> void:
 	_bf_floor.collision_layer = 1 << 9
 	_bf_floor.add_child(cs)
 	_world.add_child(_bf_floor)
+	_bf_scene_nodes.append(_bf_floor)
 
 
 func _floor_exists(x: float, y: float, z: float) -> bool:
@@ -2622,8 +2736,8 @@ func viewer_cast(caster: int, skill: int) -> void:
 			t.buffs.clear()
 			t.chanting = false
 			t.gauge = 0
-			if t.actor and t.actor.has_pose(IDLE_POSE):
-				t.actor.play(IDLE_POSE)
+			if t.actor and t.actor.has_pose(idle_pose()):
+				t.actor.play(idle_pose())
 
 
 ## 技能测试 (--skill-test): 轮到会这招的队员就放下一招; 敌人不行动、每招后回满; 打印 SKILLTEST 结果
@@ -3016,7 +3130,8 @@ func _skill_entries(u: BattleUnit, subs: Array) -> Array:
 
 func _item_entries(sb: int) -> Array:
 	var out: Array = []
-	for it in State.items:
+	# 按背包链表顺序 (表头在前); 黑龙另有 _item_nodes
+	for it in (State.items.keys() if State.is_swd4() else Bag.order()):
 		var r := obj(int(it))
 		if r.get("kind") == 2 and int(r.get("sub", 0)) == sb and int(r.get("atk_id", 0)) and int(State.items[it]) > 0:
 			out.append({"id": int(it), "name": str(r.name), "right": "%2d" % int(State.items[it]), "ok": _usable_extra(r, int(it)),
@@ -3058,6 +3173,7 @@ func _pay(u: BattleUnit, r: Dictionary) -> void:
 
 ## 普通攻击: 先判暴击 (状态 0x28 → 用 0x3EE 的演出, 我方 ×2/×3, 怪物 ×2)
 func _do_attack(u: BattleUnit, ts: Array, force_crit := false, must_hit := false) -> void:
+	_combo_mark()
 	var crit := force_crit or Formula.roll_crit(u)
 	_force_hit = must_hit
 	var rec: Dictionary = u.weapon.duplicate()
@@ -3084,6 +3200,7 @@ const PANEL_HIDE_SUBS := [201, 202, 203, 305, 306]
 
 
 func _do_action(u: BattleUnit, r: Dictionary, ts: Array) -> void:
+	_combo_mark()
 	if u.party and int(r.get("kind", 0)) == 3 and int(r.get("sub", 0)) in PANEL_HIDE_SUBS:
 		hud_panel = false
 	_message(str(r.get("name", "")))
@@ -3091,6 +3208,7 @@ func _do_action(u: BattleUnit, r: Dictionary, ts: Array) -> void:
 
 
 func _do_defend(u: BattleUnit) -> void:
+	_combo_mark()
 	_end_turn_cam()
 	u.defending_cmd = true
 	if u.actor.has_pose(3):
@@ -3131,8 +3249,9 @@ func _run_atk(u: BattleUnit, ts: Array, rec: Dictionary, atk_id: int, crit: bool
 	run.steps = steps
 	add_child(run)
 	face(u, 1)
+	_before_atk(u)
 	_end_turn_cam()
-	_saved_cam = {"ft": cam.ft, "angt": cam.angt, "dt": cam.dt, "follow": cam.follow, "off": cam.follow_off}
+	_saved_cam = {"ft": cam.ft, "angt": cam.angt, "dt": cam.dt, "follow": cam.follow, "off": cam.follow_off, "instant": AtkRunner.sw_cam_instant}
 	await run.run()   # 直接等执行函数 (全是镜头指令的演出会同步跑完, 等信号会错过)
 	run.queue_free()
 	if not u.dead:
@@ -3253,7 +3372,11 @@ func hurt(t: BattleUnit) -> void:
 	if t.actor == null or t.dead:
 		return
 	# 受击动作 (0x43b843): 25 (0x19); 防御中 24 (0x18)。动作自带叫喊音效 (ACT 的 VW 标签)
-	var hq := 24 if (t.defending and t.actor.has_pose(24)) else 25
+	var hq := hurt_pose(t)
+	if hq < 0:
+		if t.party:
+			face(t, 3)
+		return
 	# 已经在播受击动作 (状态 0x37) 时不重播 (0x43b93b): 一招里 e 记号 + 结算会连着调好几次, 每次从第 0 帧重来会一闪一闪
 	if t.actor.pose == hq and t.actor.pose_tick < t.actor.pose_len - 1:
 		return
@@ -3287,8 +3410,8 @@ func _hurt_done(t: BattleUnit, hq: int) -> void:
 		await get_tree().process_frame
 	if not is_instance_valid(a) or t.dead or a.pose != hq:
 		return
-	if a.has_pose(IDLE_POSE):
-		a.play(IDLE_POSE)
+	if a.has_pose(idle_pose()):
+		a.play(idle_pose())
 	if t.summon:
 		fade_unit(t, true, 0x19)   # 0x43b928: 护驾受击结束淡出
 	if t.party and t != active:
@@ -3329,9 +3452,6 @@ func _check_down(t: BattleUnit) -> void:
 			# 木甲技术点 (0x442865, 记录 +0xc4 = 奖励块第 7 个字): 累加后不超过车芸这一级还能拿的量 (0x4035e1, 同机关侦查术)
 			rewards.tech += int(rw.get("tech", 0))
 			rewards.tech = mini(int(rewards.tech), _tech_cap())
-		var drops: Array = t.rec.get("drops", [])
-		if drops.size() and int(drops[0][1]) and randi() % 300 % 100 < int(drops[0][0]):
-			rewards.items.append(int(drops[0][1]))
 		if t.captured:
 			_capture_death(t)
 		else:
@@ -3418,7 +3538,7 @@ func _check_end() -> void:
 	# 结束流程 0x442925: 锁定中 ([0x9253c0], FIGTALK 0x18) 或自动结束方式非 0 ([0x925a24]) 时不触发; 解锁时再检查一次
 	if result != "" or viewer or end_mode != 0 or locked:
 		return
-	if alive(false).is_empty():
+	if alive(false).is_empty() or _fv:
 		_finish("win")
 	elif alive(true).filter(func(x): return not x.summon).is_empty():   # 护驾不算活着的队员
 		_finish("lose")
@@ -3472,15 +3592,20 @@ func _enemy_turn(u: BattleUnit) -> void:
 					return
 				rule = null
 			0x1f4:
+				# 0x401f31: r = rand(100); 第 k 项区间 [lo, hi] 闭区间, lo = 前 k 项和, hi = 前 k+1 项和 (第 0 项是 [0, w0]),
+				# 按顺序取第一个命中的 (边界值归前一项)。都不中时原版读到表尾之外 (不定), 这里不跳
 				var r := randi() % 100
+				var lo := 0
+				var hi := int(a[0]) if a.size() else 0
 				for k in a.size():
-					r -= int(a[k])
-					if r < 0:
+					if r >= lo and r <= hi:
 						pc = at.get(int(tg[k]), pc)
 						break
+					lo += int(a[k])
+					hi += int(a[k + 1]) if k + 1 < a.size() else 0
 			0x1f5:
 				cand = _ai_candidates(u, side, rule) if rule != null else [u]
-				if cand.size() and randi() % 100 < int(a[0]):
+				if cand.size() and randi() % 100 <= int(a[0]):   # 0x401eb4: r ≤ p 跳 (ja 不跳)
 					pc = at.get(int(tg[0]), pc)
 				rule = null
 			0x1f6:
@@ -3511,7 +3636,9 @@ func _enemy_turn(u: BattleUnit) -> void:
 					pc = at.get(int(tg[0]), pc)
 			0x000a, 0x0032:
 				pc = at.get(int(tg[randi() % tg.size()] if op == 0x32 else tg[0]), pc)
-			0x0066, 0xffff:
+			0x0066:
+				pass   # 0x401e29: 报错后继续执行下一条 (0x4023aa → 0x401b9f), 不结束
+			0xffff:
 				break
 	# 走到结尾还没选出行动: 普攻随机目标
 	var ps := alive(true)
@@ -3628,11 +3755,17 @@ func _run_figtalk() -> void:
 			"set_battle_music":
 				music = int(a[0])
 			"play_battle_music":
-				_play_music(music if music else 81)
+				_play_music(music if music else _figtalk_default_music())
 			"set_battle_flag_9253d0":
 				no_escape = true
-			"switch_battlefield":   # 0x9a: 换到另一个战场, 从它的 FIGTALK 重新开始 (地图端接着开新战斗)
-				_finish("switch:%d" % int(a[0]))
+			"switch_battlefield":   # 0x9a (0x45bc58 → 0x4458b9): 同一场战斗里换战场、换一波敌人, 接着跑新战场的 FIGTALK
+				# 黑龙 0x9a (0x47fc6b → 0x46b020) 同一套: 敌方重置、清特效 / 粒子 / 提示窗、载新战场和敌人、0x47e480 换 FIGTALK
+				switch_wave(int(a[0]))
+				code = db.figtalk.get(str(int(bf.get("figtalk", bf_id - 1))), [])
+				at = {}
+				for i in code.size():
+					at[int(code[i][0])] = i
+				pc = 0   # 0x45b775 (黑龙 0x47e480): FIGTALK 指针换成新战场脚本开头, 回到解释循环直接往下跑
 			"counter_text":   # 0x7df (0x45c265): 只换文本 — 战斗收尾时 (field.start_battle) 用; 跨战斗保留, 不存档
 				Battle.countdown_text = [str(a[0]), str(a[1])]
 			"window_type":   # 0x0e (0x45b8d1): 字距 [0x4e4814] (与事件脚本 text_char_spacing 同一个全局值)
@@ -3650,13 +3783,16 @@ func _run_figtalk() -> void:
 				# 0x10 只让单位不行动 (0x4324cc)、不被选中, 不影响绘制 (绘制只跳过 0x8, 0x43e084) —— 以前当成隐藏,
 				# 睚眦战看不到站在一边的桓远之、躺在地上的太史安, 偷袭演出里桓远之也是隐形的 (用户反馈)
 				var u := _unit(int(a[0]))
-				if u and int(a[1]) & 0x10:
-					u.absent = true
-					u.down = true
-				if u and int(a[1]) & 0x8 and u.actor:   # 0x8 才不画 (例 战场 177 我方 2 号 0x1c)
-					u.down = false
-					u.absent = true
-					u.actor.visible = false
+				if _figtalk_status(true, u, int(a[1])):
+					pass
+				else:
+					if u and int(a[1]) & 0x10:
+						u.absent = true
+						u.down = true
+					if u and int(a[1]) & 0x8 and u.actor:   # 0x8 才不画 (例 战场 177 我方 2 号 0x1c)
+						u.down = false
+						u.absent = true
+						u.actor.visible = false
 			"set_initiative":
 				_initiative(int(a[0]))
 			"start_battle":
@@ -3678,7 +3814,7 @@ func _run_figtalk() -> void:
 				if n < 0:
 					break
 				var goal := actions_done + n
-				while (actions_done < goal or acting) and result == "":
+				while (actions_done < goal or (acting and _turns_wait_idle())) and result == "":
 					await get_tree().process_frame
 			"lock_battle":   # 0x18 (0x45b948): [0x9253c0] = 1 —— 只置标志: 不派发新行动 (0x441683)、不走结束流程 (0x442944)
 				locked = true
@@ -3732,7 +3868,8 @@ func _run_figtalk() -> void:
 				if u2 and (u2.dead or u2.absent) and jumps.size():
 					pc = at.get(int(jumps[0]), pc)
 			"if_random_goto":
-				if randi() % 500 % 100 <= int(a[0]) and jumps.size():
+				var roll := dbg_roll if dbg_roll >= 0 else randi() % 500 % 100
+				if roll <= int(a[0]) and jumps.size():
 					pc = at.get(int(jumps[0]), pc)
 			"set_unit_anim":
 				var u3 := _unit(int(a[0]))
@@ -3796,12 +3933,10 @@ func _run_figtalk() -> void:
 						rewards.items.append(int(a[0]))
 			"take_item":   # 0x84
 				State.give_item(int(a[0]), -int(a[1]))
-			"force_victory":   # 0x96: 敌方全部算倒下; 状态栏隐藏 (0x45cb8a)
-				hud_panel = false
-				for u in alive(false):
-					u.hp = 0
-					_check_down(u)
-				_check_end()
+			"force_victory":   # 0x96 (0x45cb95) / 黑龙 0x47fafe
+				_force_victory(false)
+			"force_victory2":   # 0x97 (0x45cb64) / 黑龙 0x47fb54: 苍之涛数据没用到; 黑龙战场 9 / 18 用
+				_force_victory(true)
 			"fade_end_battle", "end_battle":   # 0x99 淡出后结算 / 0x7eb 立即结算 (0x4405c1, 按胜利结算)
 				if result == "":
 					_finish("win")
@@ -3814,7 +3949,9 @@ func _run_figtalk() -> void:
 					_check_end()
 			"clear_unit_status":   # 0x3d
 				var cu := _unit(int(a[0]))
-				if cu:
+				if _figtalk_status(false, cu, int(a[1])):
+					pass
+				elif cu:
 					for b in Formula.STATUS_NAMES:
 						if int(a[1]) & int(b):
 							cu.clear_status(int(b))
@@ -3878,9 +4015,115 @@ func _run_figtalk() -> void:
 			"wait_minigame2_goto":   # 0x7e9 (0x45cfb1): 状态还是 0x1f 就等; [0x9efb54] = 1 才跳转 —— 拼图从不写它, 所以不跳
 				while mg_state == 0x1f and result == "":
 					await get_tree().process_frame
+			"op_0035", "op_0036":   # 黑龙 FIGTALK 0x35 / 0x36 (SWD4 0x47f2a4 / 0x47f48f): 无操作数, 让出一帧 (苍之涛没有)
+				_figtalk_op4(op)
+				await get_tree().process_frame
 			"end_script", "end":
 				break
 	_figtalk_running = false
+
+
+## FIGTALK 0x3c / 0x3d 加 / 清单位状态位: 返回 true = 子类已处理 (黑龙覆盖, 状态字和位含义与苍之涛不同); 苍之涛走下面原来的分支
+## FIGTALK 0x9a 换战场 (0x4458b9, 逆向确认; 苍之涛):
+##   1. 敌方单位 (+0x19c0 位 1, 0x439be1) 逐个重置 (0x433ff0) —— 第一波直接消失, 不演倒下; 我方 (含护驾) 不动:
+##      生命 / 灵力 / 状态 / ATB 都保留, 只把「原位」+0x1844 设成当前位置 (0x445bae)
+##   2. 单位数减掉敌方数, 敌方倒下数 [0x925344] = 0、敌方数 [0x92533e] = 0; 清特效 (0x4900e9 / 0x493830)、提示窗 (0x48f181(1))、
+##      释放场景资源 (0x41bb0b / 0x41d02e / 0x42f1e5 / 0x41efb7)
+##   3. 当前战场 [0x92539c] = 新号, 0x44c51d 读新战场记录、0x4146bb 载场景、场景 ACT 重设 (同开战 0x43fd88–0x43fe1e)
+##   4. 按新记录逐个放敌人 (同开战 0x440218 那一段: 0x443374 / 0x430f85 / 0x431846 / 0x431a65 …); 新一波里每种敌人图鉴 +5
+##      (0x445b83 → 0x44c5d7(id, 5) —— 只看这一波, 不管第一波见过没有)
+##   5. 0x45b775(新号) 换 FIGTALK 脚本
+##   没动的: 经验 / 金钱 / 资源 / 木甲点累计 [0x925230..0x925244] (只在开战 0x43fb90 清), 我方倒下数 [0x925342]、
+##   各种战斗旗标 (禁逃跑、强制胜利 …)、镜头、音乐 (新脚本自己 play_battle_music)。掉落在结算时 (0x45aa24) 只掷当时槽里的敌人,
+##   第一波已被覆盖, 不掷。没有淡入淡出、没有进入战斗音效 (开战才有 0x43fc79)
+func switch_wave(n: int) -> void:
+	# 0x4458b9 开头: 先拆天气粒子 [0x9259fc] 雨线 (呼风唤雨 0x445c4b) / [0x9259f8] 下雪 (0x445d76, 我们没做);
+	# 中段 0x4900e9 (0x907a10) / 0x493830 (粒子管理器 0x907970、0x907948) 把正在播的特效和粒子全部清掉
+	rain_stop()
+	var wn := world_node()
+	if wn:
+		for c in wn.get_children():
+			if c is Fx or c is FxEmitter:
+				c.queue_free()
+	for i in range(6, units.size()):
+		var e: BattleUnit = units[i]
+		if e == null or e.party:
+			continue
+		if active == e:
+			active = null
+		if e.actor:
+			e.actor.queue_free()
+		units[i] = null
+	for u in units:
+		if u and u.party and u.actor and not u.absent:
+			u.home = u.actor.gpos
+	dialog.close_all()
+	_tm = {}
+	_msg_text = ""
+	_msg.queue_redraw()
+	for nd in _bf_scene_nodes:
+		if is_instance_valid(nd):
+			nd.queue_free()
+	_bf_scene_nodes.clear()
+	_bf_floor = null
+	_scene_mats.clear()
+	_bf_uv.clear()
+	_bf_t = 0.0
+	bf_id = n
+	bf = db.battlefields.get(str(n), {})
+	_load_bf_scene()
+	_apply_scol()
+	var seen := {}
+	var i := 6
+	for e in bf.get("enemies", []):
+		var p: Array = e.pos
+		units[i] = _enemy_unit(int(e.id), i, Vector3(p[0], p[1], p[2]), float(e.get("facing", 0)))
+		if not State.is_swd4() and not seen.has(int(e.id)):   # 黑龙 0x46b020 没有登记图鉴
+			seen[int(e.id)] = true
+			Fame.add_monster(int(e.id), 5)
+		_seen_ids[int(e.id)] = true
+		_wave_enemy_init(units[i])
+		i += 1
+	if OS.get_cmdline_user_args().has("--trace-events"):
+		print("WAVE bf=%d enemies=%d exp=%d money=%d" % [n, i - 6, int(rewards.exp), int(rewards.money)])
+
+
+## 换波后新敌人的初始化 (苍之涛没有; 黑龙覆盖: 0x46b2b1 每个敌人走 rand(20) 拍 0x4526f0)
+func _wave_enemy_init(_u: BattleUnit) -> void:
+	pass
+
+
+func _figtalk_status(_set: bool, _u: BattleUnit, _bits: int) -> bool:
+	return false
+
+
+## FIGTALK 0x96 / 0x97 (强制胜利, 两部游戏一样; 苍之涛 0x45cb95 / 0x45cb64, 黑龙 0x47fafe / 0x47fb54):
+## 敌方倒下数 [0x925344] = 敌方总数 [0x92533e]、[0x92520c] |= 4 (要求跑结束判定 0x442925)、锁定 [0x9253c0] = 0、
+## 胜利前 60 帧倒计数 [0x4e2a60] = 0 (下一次判定就成立)、0x4515ce(0) 状态栏不画; 0x97 再 |= 0x10000000。
+## 不打倒任何敌人: 没有倒下动作、不加经验 / 金钱 / 资源 (那些在倒下时累计)。掉落照样掷 (含还站着的, 见 _roll_drops)。
+## 以前苍之涛 0x96 把活着的敌人都打倒 (会把活着的敌人也算倒下、给经验、播倒下), 0x97 没接
+func _force_victory(two: bool) -> void:
+	_fv = true
+	if two:
+		_fv2 = true
+	locked = false
+	hud_panel = false
+	_check_end()
+
+
+## 黑龙 FIGTALK 0x35 / 0x36 的效果 (BattleSwd4 覆盖; 苍之涛没有这两条)
+func _figtalk_op4(_op: String) -> void:
+	pass
+
+
+## FIGTALK 0x14 play_battle_music 没设曲目时的默认曲 (苍之涛 81; 黑龙子类覆盖)
+func _figtalk_default_music() -> int:
+	return 81
+
+
+## FIGTALK 0x16 run_battle_turns 是否还要等「没有行动在进行」(苍之涛 0x45c73e 要; 黑龙子类覆盖)
+func _turns_wait_idle() -> bool:
+	return true
 
 
 func _unit(i: int) -> BattleUnit:
@@ -3996,9 +4239,12 @@ func cam_op(st: Dictionary, caster: BattleUnit, ts: Array) -> void:
 
 
 ## 镜头指令等到位 (camera_instant_off 时, 原版每条 look / zoom / pos 都等镜头移到位才往下执行); 最多 4 秒
-func cam_wait() -> void:
+## channel ≥ 0 (黑龙): 只等这条指令改的那个通道 —— ATK 0x26 pos / 0x29 对准施术者 → 0x485540 注视点,
+## 0x27 look → 0x4855e0 角度, 0x28 zoom → 0x485660 距离 (0x46e86b / 0x46e969 / 0x46eafc / 0x46ec0c)。
+## 以前三项一起等: 0x2a 跟随目标之后注视点一直在追, look 要等到 4 秒超时, 出招动作早播完了特效才出 (用户反馈 墨家拳)
+func cam_wait(channel := -1) -> void:
 	var t0 := Time.get_ticks_msec()
-	while not cam.arrived() and Time.get_ticks_msec() - t0 < 4000:
+	while not (cam.channel_arrived(channel) if channel >= 0 else cam.arrived()) and Time.get_ticks_msec() - t0 < 4000:
 		await get_tree().process_frame
 
 
@@ -4138,7 +4384,10 @@ func _unhandled_input(e: InputEvent) -> void:
 	if _talkmsg_input(e):
 		get_viewport().set_input_as_handled()
 		return
-	if e.is_action_pressed("ui_accept") or (e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT):
+	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+		if dialog.click():   # 有选项按钮时只认点在按钮里、且不在键盘模式 (0x465656)
+			get_viewport().set_input_as_handled()
+	elif e.is_action_pressed("ui_accept"):
 		if dialog.advance():
 			get_viewport().set_input_as_handled()
 
@@ -4194,13 +4443,15 @@ func _finish(r: String) -> void:
 		var n: Dictionary = field.names.music if field else {}
 		if n.has("8"):
 			Game.play_music_then(str(n["8"]), str(n.get("9", n["8"])))
-		# 胜利姿势 (0x443142): 每个存活的我方单位 (含车芸本体) 播动作 0x23 (35, 不循环, 停在末帧), 结算画面期间一直保持
+		# 胜利姿势 (0x443142): 每个存活的我方单位 (含车芸本体) 播动作 0x23 (35, 不循环, 停在末帧), 结算画面期间一直保持;
+		# [0x92520f] & 0x10 (FIGTALK 0x97) 时播 0xf (0x44312d → 0x44314f), 表情同样是 5
+		var vp := 0xf if _fv2 and not State.is_swd4() else victory_pose()
 		for u in units:
 			if u and u.party and not u.dead and not u.summon:
 				face(u, 5)
 				for a in [u.actor, u.figure]:
-					if a and a.has_pose(VICTORY_POSE):
-						a.play(VICTORY_POSE)
+					if a and a.has_pose(vp):
+						a.play(vp)
 		_victory_cam()
 		await _victory()
 	# 写回我方状态; 倒下的队员复活为 1 HP (0x4405c1)
@@ -4219,6 +4470,22 @@ func _finish(r: String) -> void:
 	# 那时 field.start_battle 还卡在 add_child, 没有 await finished, 信号丢了就永远等下去
 	await get_tree().process_frame
 	finished.emit(r)
+
+
+## 结算掉落 (0x45aa24, 进结算 0x66 时 0x44e1be 调一次): [0x92520c] & 0x10000000 (FIGTALK 0x97) 或我方已逃跑 ([0x9253cc]) 时整段跳过;
+## 否则对敌方槽 6 .. 6 + [0x92533e] 逐个 0x436493 掷一次 —— 不看是否倒下: 被打倒、被收化、FIGTALK 0x96 强制胜利时还站着的都掷,
+## 只有逃跑的不掷 (逃跑 0x43d35c 把掉落 +0x13c4 清 0)。被召唤 (0x444fd1) / 变身覆盖掉的旧单位不在槽里, 不掷。
+## 0x436493: 掉落物 +0x13c4 ≠ 0 且 rand(300) % 100 < 几率 +0x13c8。以前在倒下时掷, 强制胜利时还站着的没掷、被覆盖的槽多掷
+func _roll_drops() -> void:
+	if _fv2:
+		return
+	for i in range(6, units.size()):
+		var t: BattleUnit = units[i]
+		if t == null or t.party or t.fled:
+			continue
+		var drops: Array = t.rec.get("drops", [])
+		if drops.size() and int(drops[0][1]) and randi() % 300 % 100 < int(drops[0][0]):
+			rewards.items.append(int(drops[0][1]))
 
 
 ## 胜利镜头 (0x442d22–0x4430f7, 旗标 8000 置位时不切): 随机挑一个在场存活的队员 (云狐代表车芸) 转向 180°;
@@ -4266,6 +4533,7 @@ func _victory_cam() -> void:
 ## 每个在场存活的队员都拿全额经验 (不按人数分); 装备着可修练法宝时先分出 总量/10 (两件都能修练各得一半, 队员只扣一份);
 ## 数值在这里一次写进存档, 画面上再按原版逐帧滚动显示。升级每级一页 (同一人连升几级就几页)
 func _victory() -> void:
+	_roll_drops()
 	var cards: Array = []
 	var levelups: Array = []
 	for u in units:

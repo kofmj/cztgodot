@@ -5,7 +5,12 @@ extends Node
 ## 启用 / 停用、加载顺序存在设置里: mods/disabled = [mod id], mods/order = [mod id] (越靠前越先加载)。改动在下次启动游戏时生效。
 ##
 ## mod 内容 (文件夹或 .pod 归档里的路径):
-##   mod.json         {"id": "作者.名字", "name": 显示名, "version": "1.0.0", "author": 作者, "game": 适配版本, "description": 简介}
+##   mod.json         {"id": "作者.名字", "name": 显示名, "version": "1.0.0", "author": 作者, "game": 适配版本, "description": 简介,
+##                     "target": 适用游戏 (GameProfiles id: "czt" 苍之涛 / "swd4" 黑龙; 没写 = "czt")}
+##                    target 不是当前游戏的 mod 列出来但标「无法加载」(编号、数据格式都对不上)。
+##                    每部游戏各自的 mod 目录 (Game.user_path("mods")) 和设置节 (_sect(): 苍之涛 [mods], 别的 [mods_<id>])
+##                    下面 items / monsters / battles / skills / characters / newgame / quests 是苍之涛的格式;
+##                    黑龙的这几种文件按黑龙原版数据解析, 格式见 swd4/mod_swd4.gd (ModSwd4)
 ##   maps/<地图号>.json {"npcs": [{"id": "@npc:1", "name": 显示名, "act": 模型 ACT, "pose": 0, "facing": 0,
 ##                                "pos": [x, y, z], "event": "@event:1", "ai": 0, "flags": 8224}]}   追加到原版地图角色表
 ##   events.json      {"1": [[位置, 指令, 参数...], ...]}   格式同 extracted/game/events/*.json 的 codes (跳转写目标位置)
@@ -115,7 +120,10 @@ const MONSTER_STATS := ["level", "hp", "mp", "sp", "atk", "def", "spd", "matk", 
 const MONSTER_KEYS := ["name", "desc", "exp", "money", "drop", "counter"] + MONSTER_STATS   # mod 怪物能改的字段
 const BATTLE_SIMPLE_OPS := ["set_battle_music", "play_battle_music", "set_initiative", "start_battle", "run_battle_turns", "end_script", "end"]
 const MAX_MODEL_BYTES := 20 * 1024 * 1024
-const ROOT := "user://mods"
+## 工坊目录: 苍之涛 user://mods (沿用), 别的游戏 user://<id>/mods
+var ROOT: String:
+	get:
+		return Game.user_path("mods")
 
 ## 找到的全部 mod (工坊菜单列表用): {id, name, version, author, description, kind: "dir"/"pod", path, size, fingerprint,
 ##   dev (命令行指定), enabled, status: "loaded" / "disabled" / "error", error, preview: PackedByteArray}
@@ -150,7 +158,30 @@ const MAX_ASSET_BYTES := 8 * 1024 * 1024
 
 
 func _ready() -> void:
-	reload()
+	if not Game.profile.is_empty():   # 启动选择画面还没选游戏: 等 Game.use_profile 选好再加载 (mod 要对照这部游戏的原版数据)
+		reload()
+
+
+func _enabled() -> bool:
+	return Game.has_feature("mods")
+
+
+## 设置里记启用列表 / 加载顺序的节: 苍之涛沿用 [mods] (老玩家设置不用迁移), 别的游戏 [mods_<id>] (几部游戏的 mod 各管各的)
+func _sect() -> String:
+	var gid := str(Game.profile.get("id", GameProfiles.DEFAULT))
+	return "mods" if gid == GameProfiles.DEFAULT else "mods_" + gid
+
+
+## mod.json 的 "target": 这个 mod 适用于哪部游戏 (GameProfiles 的 id)。没写 = 苍之涛 (工坊最早只有苍之涛, 老 mod 都没写)
+static func mod_target(man: Dictionary) -> String:
+	return str(man.get("target", GameProfiles.DEFAULT))
+
+
+## 是不是这部游戏专用、要按它自己的原版数据格式解析的文件 (苍之涛格式的 items / monsters … 对黑龙不适用)
+func _json_cz(files: Dictionary, path: String) -> Variant:
+	if str(Game.profile.get("id", GameProfiles.DEFAULT)) != GameProfiles.DEFAULT:
+		return null   # 别的游戏: 这些文件由它自己的解析器处理 (黑龙见 ModSwd4.parse)
+	return _json(files, path)
 
 
 ## 重新扫描并加载 (工坊菜单改了启用 / 顺序后, 回到标题画面时调用; 进了游戏的地图数据在下次读图时才用到新结果)
@@ -177,6 +208,8 @@ func reload() -> void:
 	voice_mod = ""
 	tweaks.clear()
 	errors.clear()
+	if not _enabled():   # 这部游戏还没打开创意工坊 (GameProfiles features)
+		return
 	var srcs: Array = []
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--mod="):
@@ -195,7 +228,7 @@ func reload() -> void:
 			errors.append("%s: %s" % [m.path.get_file(), m.error])
 		installed.append(m)
 	# 加载顺序: 命令行的最先, 其余按设置 mods/order, 没排过的按 id
-	var order: Array = Game.get_setting("mods", "order", [])
+	var order: Array = Game.get_setting(_sect(), "order", [])
 	installed.sort_custom(func(x, y):
 		if x.dev != y.dev:
 			return x.dev
@@ -217,18 +250,18 @@ func reload() -> void:
 ## 启用的 mod (设置 mods/enabled): 新放进文件夹的 mod 默认不启用 (用户要求), 要在工坊里手动启用。
 ## 旧版设置记的是停用列表 mods/disabled: 第一次升级时把当时没停用的都记成启用, 保持原状
 func _enabled_ids(srcs: Array) -> Array:
-	if Game.has_setting("mods", "enabled"):
-		return Game.get_setting("mods", "enabled", [])
-	if not Game.has_setting("mods", "disabled"):
+	if Game.has_setting(_sect(), "enabled"):
+		return Game.get_setting(_sect(), "enabled", [])
+	if not Game.has_setting(_sect(), "disabled"):
 		return []
-	var disabled: Array = Game.get_setting("mods", "disabled", [])
+	var disabled: Array = Game.get_setting(_sect(), "disabled", [])
 	var ids: Array = []
 	for s in srcs:
 		if not s.dev:
 			var m := _read_source(str(s.path), false, [])
 			if m.status != "error" and not m.id in disabled and not m.id in ids:
 				ids.append(m.id)
-	Game.set_setting("mods", "enabled", ids)
+	Game.set_setting(_sect(), "enabled", ids)
 	return ids
 
 
@@ -266,6 +299,13 @@ func _read_source(path: String, dev: bool, enabled: Array) -> Dictionary:
 		if man.has(k):
 			m[k] = str(man[k])
 	m.preview = files.get("preview.png", PackedByteArray())
+	m.target = mod_target(man)
+	var gid := str(Game.profile.get("id", GameProfiles.DEFAULT))
+	if m.target != gid:   # 别的游戏的 mod: 列出来但不加载 (数据格式 / 编号都对不上)
+		var tp := GameProfiles.find(m.target)
+		m.status = "error"
+		m.error = "这是《%s》的 mod，不能用于本作" % str(tp.get("name", m.target)) if not tp.is_empty() else "不认识的适用游戏 %s" % m.target
+		return m
 	m.files = files
 	if installed.any(func(o): return o.id == m.id and o.status != "error"):
 		m.status = "error"
@@ -370,6 +410,8 @@ func _inject_items() -> void:
 		var kk := str(key).get_slice(":", 1)
 		if str(key).begins_with("obj:"):
 			Battle.db.objs[kk] = _orig[key]
+		elif str(key).begins_with("sw4:"):   # 黑龙改过的别的原版数据 (ModSwd4.restore)
+			ModSwd4.restore(str(key), _orig[key])
 		else:
 			Battle.db.growth[kk] = _orig[key]
 	_orig.clear()
@@ -382,7 +424,9 @@ func _inject_items() -> void:
 		var srec: Dictionary = (Battle.db.objs[ks] as Dictionary).duplicate(true)
 		srec.merge(skill_edits[sid], true)
 		Battle.db.objs[ks] = srec
-	for c in chars:
+	if State.is_swd4():
+		ModSwd4.inject(self)   # 黑龙: 改队员 (格式不同, 见 ModSwd4)
+	for c in (chars if not State.is_swd4() else {}):
 		var sk := str(c)
 		var e: Dictionary = chars[c]
 		_orig["obj:" + sk] = Battle.db.objs[sk]
@@ -919,7 +963,7 @@ func _load_mod(m: Dictionary) -> void:
 				"meta": {"act": aid, "poses": poses, "groups": [{"glb": "@mod"}]}}
 	# 自定义物品: 复制原版物品记录, 只改允许的字段
 	var new_items := {}
-	var itm: Variant = _json(files, "items.json")
+	var itm: Variant = _json_cz(files, "items.json")
 	if itm is Dictionary:
 		Battle.load_db()
 		for k in itm:
@@ -956,7 +1000,7 @@ func _load_mod(m: Dictionary) -> void:
 	# 自定义怪物: 复制原版怪物记录, 只改允许的字段
 	var new_monsters := {}
 	var new_bestiary: Array = []
-	var mon: Variant = _json(files, "monsters.json")
+	var mon: Variant = _json_cz(files, "monsters.json")
 	if mon is Dictionary:
 		var recs: Dictionary = _records().get("bestiary_by_id", {})
 		for k in mon:
@@ -1024,7 +1068,7 @@ func _load_mod(m: Dictionary) -> void:
 				new_bestiary.append(be)
 	# 自定义战斗: 复制原版普通战场, 换敌人
 	var new_battles := {}
-	var bts: Variant = _json(files, "battles.json")
+	var bts: Variant = _json_cz(files, "battles.json")
 	if bts is Dictionary:
 		for k in bts:
 			var e: Variant = bts[k]
@@ -1062,7 +1106,7 @@ func _load_mod(m: Dictionary) -> void:
 	# 技能 / 绝技
 	var new_skills := {}
 	var new_sedits := {}
-	var sk: Variant = _json(files, "skills.json")
+	var sk: Variant = _json_cz(files, "skills.json")
 	if sk is Dictionary:
 		Battle.load_db()
 		for k in sk:
@@ -1118,7 +1162,7 @@ func _load_mod(m: Dictionary) -> void:
 				new_skills[skill_id(mod_id, int(k))] = rec
 	# 改队员 / 开局
 	var new_chars := {}
-	var ch: Variant = _json(files, "characters.json")
+	var ch: Variant = _json_cz(files, "characters.json")
 	if ch is Dictionary:
 		for k in ch:
 			if int(k) not in [1, 2, 3] or not ch[k] is Dictionary:
@@ -1139,7 +1183,7 @@ func _load_mod(m: Dictionary) -> void:
 				_reject(m, "队员 %s 的 map_act 要是 ACT 号或 @model:N" % k)
 				return
 			new_chars[int(k)] = e
-	var ng: Variant = _json(files, "newgame.json")
+	var ng: Variant = _json_cz(files, "newgame.json")
 	var new_ng := {}
 	if ng is Dictionary:
 		for key in ng:
@@ -1149,7 +1193,7 @@ func _load_mod(m: Dictionary) -> void:
 		new_ng = _resolve(ng, mod_id)
 	# 任务: 只能用本 mod 的旗标 (不能把原版任务的旗标挂到别处)
 	var new_quests: Array = []
-	var qs: Variant = _json(files, "quests.json")
+	var qs: Variant = _json_cz(files, "quests.json")
 	if qs is Dictionary:
 		var keys: Array = qs.keys()
 		keys.sort_custom(func(x, y): return int(x) < int(y))
@@ -1166,6 +1210,19 @@ func _load_mod(m: Dictionary) -> void:
 				return
 			var text := str(e.text)
 			new_quests.append({"text": text, "flag_accept": fa, "flag_done": fd, "main": text.begins_with("★"), "mod": mod_id})
+	if State.is_swd4():   # 黑龙: 物品 / 怪物 / 战斗 / 技能 / 队员 / 开局 / 任务按黑龙自己的数据格式解析 (ModSwd4)
+		var sw: Variant = ModSwd4.parse(self, m, files, new_models)
+		if sw == null:
+			return
+		new_items = sw.items
+		new_monsters = sw.monsters
+		new_bestiary = sw.bestiary
+		new_battles = sw.battles
+		new_skills = sw.skills
+		new_sedits = sw.sedits
+		new_chars = sw.chars
+		new_ng = sw.newgame
+		new_quests = sw.quests
 	var new_npcs := {}
 	var new_names := {}
 	var new_enc := {}
@@ -1268,7 +1325,7 @@ func is_voice_pack(m: Dictionary) -> bool:
 ## 工坊菜单: 启用 / 停用 (记进设置, 下次 reload 生效)。启用配音包时停掉别的配音包 (一次只能用一个),
 ## 返回因此被停用的 mod 名字
 func set_enabled(mod_id: String, on: bool) -> Array:
-	var enabled: Array = Game.get_setting("mods", "enabled", []).duplicate()
+	var enabled: Array = Game.get_setting(_sect(), "enabled", []).duplicate()
 	enabled.erase(mod_id)
 	if on:
 		enabled.append(mod_id)
@@ -1281,7 +1338,7 @@ func set_enabled(mod_id: String, on: bool) -> Array:
 				o.enabled = false
 				o.status = "disabled"
 				off.append(str(o.name))
-	Game.set_setting("mods", "enabled", enabled)
+	Game.set_setting(_sect(), "enabled", enabled)
 	for m in installed:
 		if m.id == mod_id and m.status != "error":
 			m.enabled = on
@@ -1290,7 +1347,7 @@ func set_enabled(mod_id: String, on: bool) -> Array:
 
 ## 工坊菜单: 调整加载顺序 (列表当前顺序写进设置)
 func set_order(ids: Array) -> void:
-	Game.set_setting("mods", "order", ids)
+	Game.set_setting(_sect(), "order", ids)
 
 
 ## 工坊菜单: 删除 (只删 user://mods 里的; 命令行指定的不删)
@@ -1388,6 +1445,9 @@ func instantiate_model(act: int) -> Node3D:
 
 ## 改开局 / 车芸地图模型: field 读完 new_game.json 后调用 (newgame = 原版 MAPS.DAT 段 1 + 全局角色)
 func apply_newgame(ng: Dictionary) -> void:
+	if State.is_swd4():
+		ModSwd4.apply_newgame(self, ng)   # 黑龙开局 / 队员格式不同
+		return
 	if newgame.is_empty() and not chars.has(1):
 		return
 	var ini: Dictionary = ng.init

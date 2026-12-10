@@ -6,7 +6,20 @@ export interface Manifest {
   version: string
   author: string
   game: string
+  target?: string // 适用游戏: "swd4" 黑龙; 没写 / "czt" = 苍之涛
   description: string
+}
+
+/** 游戏 id: czt 苍之涛 / swd4 黑龙 */
+export type GameId = "czt" | "swd4"
+export const gameOf = (m: Manifest): GameId => (m.target === "swd4" ? "swd4" : "czt")
+export const GAME_NAMES: Record<GameId, string> = { czt: "苍之涛", swd4: "黑龙" }
+
+/** 黑龙方案的内容文件 (手写, 编辑器原样保留) */
+export interface RawFile {
+  path: string
+  size: number
+  kind: string
 }
 
 export interface NPC {
@@ -270,6 +283,8 @@ export interface Model {
 }
 
 export interface Status {
+  game: GameId
+  games: { id: GameId; name: string; dataOk: boolean; dir: string }[]
   gameRoot: string
   dataOk: boolean
   error: string

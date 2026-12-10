@@ -46,6 +46,7 @@ var absent := false             # 不在场 (FIGTALK set_unit_status 0x10、逃�
 var down := false               # FIGTALK set_unit_status 0x10「倒下」: 不行动 / 不能选为目标 (absent), 但模型照画、照常待机
 								# (原版绘制只看 +0x1960 & 8, 0x43e084; 例 睚眦战 92: 桓远之站在一边、太史安躺在地上, 偷袭演出里桓远之出手)
 var actions_taken := 0          # 自身行动次数 (AI 用)
+var combo := 0                  # 大山现形连招进度 (+0x1b7c, 0x439c59 推进; 单位建立时清 0, 0x4311f4 → 0x439ccb)
 var uses := {}                  # 技能槽 → 本场已用次数
 var actor: FieldActor           # 模型
 var figure: FieldActor          # 车芸本体 (云狐单位的附属, 不参战)
@@ -75,6 +76,36 @@ var variant := 0                # +0x1928 附加层选择 (ATK 0x87, 四首变�
 var money := 0                  # +0x1be8 敌人身上的钱 (0x431269: 等级 × 10, 首领 sub 120 × 50, sub 118 / 119 为 0); 偷钱 0x90 拿一半
 var decoy: FieldActor
 var moving := false             # FIGTALK move_unit_to 移动中           # 替身状态显示的复制体 (0x432d7e)              # +0x1be4 可挖取的木甲技术存量 (怪物掉落表第 2 组的 u16)
+## ---- 黑龙 (SWD4, BattleSwd4 用; 苍之涛不读写这些) ----
+var slot := -1                  # 我方队员槽 0/1/2 (指令环按槽取, 0x529a08); 客串友军 / 敌方为 −1
+var guest := false              # +0x187c (0x4578d0): 客串友军, AI 控制
+var sw_nodes: Array = []        # 状态节点 [{bit, turns, prog}], 同一状态可以多个节点并存 (0x45f380 一族)
+var stealth_turns := 0          # 隐身 (unit+0x17a4 & 0x80) 剩余回合, 就绪时 −1
+var liuhe_turns := 0            # 六合 (unit+0x17a4 & 0x200) 剩余回合, 就绪时 −1
+var no_flee := false            # +0x17b0 & 2: 不会自己逃跑 (来源未逆向, 默认 0)
+var gauge_full := false         # 行动值已 ≥1000, 下一拍才就绪
+var atb_ready := false          # +0x1860 (界面画就绪光标用; 同 gauge_full)
+var sw_sub := 0                 # FormulaSwd4 可选字段: 敌 rec+0xac 子类
+var sw_x4b0: Array = [0, 0]     # ObjData 键 0x4b0 ([0] 状态易中度 unit+0x18ae, [1] 增减益易中度 unit+0x18af)
+var sw_res: Variant = null      # 属性抗性 [r0, r1] (敌 rec x7db; 我方取节点 0x45f580, 未接 = null)
+var sw_x55c := 0                # 我方 char+0x55c (武器攻击加值, 0x486ed5)
+var sw_flags := 0               # unit+0x17a4 (0x20 必中姿态, 0x40 替身, 0x80 隐身, 0x200 六合, 0x1000000 免伤…; 结算会写 0x40)
+var sw_atk_bonus := 0           # unit+0x181c 攻击加值: 聚劲 = 法宝等级 × 攻 / 2 (0x4613a0), 伤害算完 0x461580 清
+var sw_def_down := 0            # unit+0x181e 聚劲压低的防御 (等级 × 防 / 10, 0x4613a0; 0x461580 加回)
+var sw_fabao_lv := 0            # unit+0x17bc 最近一次 0x461310 查到的法宝修练等级 (单位共用一个字段)
+var liuhe_pct := 0              # unit+0x18b3 六合减伤百分比 (0x461910)
+var sw_x17ac := 0               # unit+0x17ac 被动法宝位 (0x460820: 1 寄鬼虫 / 4 菩萨发咒 / 8 / 0x10)
+var sw_guard_k := -1            # unit+0x1852 护驾: 来自护驾表第几格 (0/1); −1 = 不是护驾
+var sw_steal := -1              # unit+0xe34 可偷物品 (−1 = 还没从记录取; 偷到后 0)
+var sw_eq70 := false            # unit+0x17ac & 0x10000000: 装着 x41a == 70 的装备 (受伤 /3)
+var sw_x1880 := false           # unit+0x1880 (0x4515a0): 机关屋单位 (FIGTALK 0x35 0x47f32d 置 1): 跳过法宝 / 被动法宝 / 愤怒一击, 普攻读自己的记录
+var sw_weapon := 0              # 黑龙 unit+0x183c 手持武器 (道具 ACT 编号, 0 = 不拿), BattleSwd4._set_weapon
+var sw_x460ea0 := 0             # 黑龙 unit+0x17b0 (u16) FIGTALK 状态字: 0x3c 或进 (0x460e30)、0x3d 清掉 (0x460e60)、读 0x460ea0。见 BattleSwd4._figtalk_status
+var sw_frozen := false          # unit+0x1898 (0x461e70): 不画 (0x452a56)、不涨行动值 (0x4526ff)、状态不计时 (0x45f746); FIGTALK 0x35 给单位 1.. 置 1
+var sw_mm: Array = [0, 0, 0]    # unit+0x180c / +0x1810 / +0x1812: 毛毛肉 0x460af0 写入的回复量 (结算 0x458f8f 读出后清 0)
+## 黑龙增减益节点 (0x45c9e0 挂到 unit+0x1610 节点表): [{flag, turns, prog, <属性>: 量 | elem_type / elem_val / pow}]
+## 挂上时量加到属性上 (我方 char+0x54c 等, 0x45e0d5), 清除时减回 (0x45f980 → 0x45fa3e) —— 所以 stat() = 基础 + 各节点量
+var sw_buffs: Array = []
 
 
 func has(bit: int) -> bool:
@@ -145,6 +176,76 @@ func status_tick() -> Array:
 	return msgs
 
 
+## ---- 黑龙状态节点 (FormulaSwd4 调用) ----
+func sw_has(bit: int) -> bool:
+	for n in sw_nodes:
+		if int(n.bit) & bit:
+			return true
+	return false
+
+
+## 挂一个节点 (不合并: 同一状态的多个节点并存, 各自计时)
+func sw_add(bit: int, turns: int) -> void:
+	sw_nodes.append({"bit": bit, "turns": turns, "prog": 0})
+	status_born[bit] = Time.get_ticks_msec()
+
+
+func sw_clear(bit: int) -> void:
+	sw_nodes = sw_nodes.filter(func(n): return not (int(n.bit) & bit))
+
+
+## FormulaSwd4 的增减益节点接口 (0x45f430 查 / 0x45f980(0, 标志) 清 / 0x45c9e0 挂)
+func sw_buff_has(flag: int) -> bool:
+	for n in sw_buffs:
+		if int(n.get("flag", 0)) & flag:
+			return true
+	return false
+
+
+func sw_buff_clear(flag: int) -> void:
+	sw_buffs = sw_buffs.filter(func(n): return not (int(n.get("flag", 0)) & flag))
+
+
+func sw_buff_add(node: Dictionary) -> void:
+	var n := node.duplicate()
+	n["prog"] = 0
+	sw_buffs.append(n)
+
+
+## 每拍: 每个节点 prog += 速度, 满 1000 轮数 −1 (prog 回 0); 轮数 ≤ 0 的移除。返回 [满了一轮的节点状态位], [移除的状态位]
+func sw_tick(rate: int) -> Array:
+	# 0x45f720: 每个节点 +0x15e += 速度, ≥ 1000 → 清 0、剩余轮数 +0x162 > 0 时 −1, 然后 (只在这一轮满了时) 轮数 ≤ 0 就移除 ——
+	# 轮数 0 的节点 (x7d5[2] = 0) 活到第一次满 1000 为止
+	var rounds: Array = []
+	var removed: Array = []
+	var keep: Array = []
+	for n in sw_nodes:
+		n.prog = int(n.prog) + rate
+		if int(n.prog) >= 1000:
+			n.prog = 0
+			if int(n.turns) > 0:
+				n.turns = int(n.turns) - 1
+			rounds.append(int(n.bit))
+			if int(n.turns) <= 0:
+				removed.append(int(n.bit))
+				continue
+		keep.append(n)
+	sw_nodes = keep
+	# 增减益节点同一张表同样计时, 清除走 0x45f980(0, 标志) (量减回属性)
+	var kb: Array = []
+	for n in sw_buffs:
+		n.prog = int(n.get("prog", 0)) + rate
+		if int(n.prog) >= 1000:
+			n.prog = 0
+			if int(n.get("turns", 0)) > 0:
+				n.turns = int(n.turns) - 1
+			if int(n.get("turns", 0)) <= 0:
+				continue
+		kb.append(n)
+	sw_buffs = kb
+	return [rounds, removed]
+
+
 func revive() -> void:
 	dead = false
 	status &= ~Formula.ST_DEAD
@@ -160,6 +261,8 @@ func stat(k: String) -> int:
 	var v := base_stat(k)
 	if buffs.has(k):
 		v += int(buffs[k][0])
+	for n in sw_buffs:   # 黑龙增减益节点 (苍之涛为空)
+		v += int(n.get(k, 0))
 	if k == "mdef" and has(Formula.ST_JOY):
 		v += base_stat(k) / 5
 	if k == "eva":

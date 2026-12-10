@@ -9,7 +9,7 @@ import { api, errText } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import type { Chapter, MapInfo, StoryEvent, Task } from "@/lib/types"
 
-let chCache: Promise<Chapter[]> | null = null
+const chCache: Record<string, Promise<Chapter[]> | undefined> = {}   // 按游戏缓存 (切换游戏时 OrigBrowser 会重新挂载)
 
 const KINDS = ["城镇", "户外", "室内", "迷宫", "地图", "剧情"]
 
@@ -90,17 +90,17 @@ function TaskBlock({ t, eventId, onEvent }: { t: Task; eventId: number | null; o
 }
 
 /** 原版内容 (只读): 剧情线路按章节 / 地图列表 */
-export function OrigBrowser({ maps, mapId, eventId, onMap, onEvent }: {
-  maps: MapInfo[] | null; mapId: number | null; eventId: number | null; onMap: (id: number) => void; onEvent: (e: StoryEvent) => void
+export function OrigBrowser({ maps, mapId, eventId, onMap, onEvent, game = "czt" }: {
+  maps: MapInfo[] | null; mapId: number | null; eventId: number | null; onMap: (id: number) => void; onEvent: (e: StoryEvent) => void; game?: string
 }) {
   const [chs, setChs] = useState<Chapter[] | null>(null)
   const [err, setErr] = useState("")
   const [q, setQ] = useState("")
   const [open, setOpen] = useState<Record<string, boolean>>({ ch01: true })
   useEffect(() => {
-    chCache ??= api.listChapters()
-    chCache.then(setChs).catch((e) => { chCache = null; setErr(errText(e)) })
-  }, [])
+    chCache[game] ??= api.listChapters()
+    chCache[game]!.then(setChs).catch((e) => { chCache[game] = undefined; setErr(errText(e)) })
+  }, [game])
   // 从别处选中的事件 (例: 开发 URL、以后的跳转): 展开它所在的章节并滚到它
   useEffect(() => {
     if (eventId === null || !chs) return
@@ -121,12 +121,12 @@ export function OrigBrowser({ maps, mapId, eventId, onMap, onEvent }: {
   return (
     <Tabs defaultValue="story" className="flex h-full flex-col gap-0 bg-sidebar">
       <TabsList className="mx-2 mt-2 grid w-[calc(100%-1rem)] grid-cols-2">
-        <TabsTrigger value="story"><BookOpenIcon />剧情</TabsTrigger>
+        <TabsTrigger value="story"><BookOpenIcon />{game === "swd4" ? "事件" : "剧情"}</TabsTrigger>
         <TabsTrigger value="maps"><MapIcon />地图</TabsTrigger>
       </TabsList>
       <TabsContent value="story" className="flex min-h-0 flex-1 flex-col">
         {chs && <p className="mx-3 mt-1 text-[11px] text-muted-foreground">
-          {chs.some((c) => c.events.some((e) => e.reached)) ? "按真实游玩顺序（自动通关录的剧情快照）" : "还没有剧情快照：按事件编号排列"}
+          {game === "swd4" ? "黑龙：按事件文件列出（还没有剧情快照）" : chs.some((c) => c.events.some((e) => e.reached)) ? "按真实游玩顺序（自动通关录的剧情快照）" : "还没有剧情快照：按事件编号排列"}
         </p>}
         <div className="relative m-2">
           <SearchIcon className="absolute top-2.5 left-2.5 size-4 text-muted-foreground" />

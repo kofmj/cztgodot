@@ -1,0 +1,8 @@
+{
+  "id": "kp.swd4-e2-override",
+  "name": "改原版（黑龙测试）",
+  "version": "0.1.0",
+  "author": "kp",
+  "target": "swd4",
+  "description": "黑龙 E2 测试：改原版事件、改 / 删原版 NPC。"
+}

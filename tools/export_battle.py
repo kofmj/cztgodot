@@ -17,8 +17,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import decompile_ai as AI  # noqa: E402
+import gameid  # noqa: E402
 import mapsdat as M  # noqa: E402
-from disasm_script import BATTLE_VM, TEXT_RE, battle_jumps, battle_table, big5, decode_bytes, read_gll  # noqa: E402
+from disasm_script import BATTLE_VM, TEXT_RE, battle_jumps, battle_table, big5, decode_bytes, read_gll, use_game  # noqa: E402
 from extract_stats import level_tables, load_objdata, read_gll as read_level  # noqa: E402
 from skill_catalog import steps_of, variants_of  # noqa: E402
 
@@ -178,21 +179,8 @@ def ai_scripts(game):
     return out
 
 
-def main(game, ext):
-    recs = load_objdata(os.path.join(game, 'ObjDATA.GLL'))
-    objs = {i + 1: obj_record(r) for i, r in recs.items() if r.get('kind') in (1, 2, 3)}
-    # 说明用简体版 (text/objdata.json 的 desc_simplified, index = ObjDATA 下标)
-    simp = {int(x['index']): x for x in json.load(open(os.path.join(ext, 'text', 'objdata.json')))}
-    for i, o in objs.items():
-        x = simp.get(i - 1, {})
-        o['desc'] = x.get('desc_simplified') or o.get('desc', '')
-        if x.get('name_simplified'):
-            o['name'] = x['name_simplified']
-    names = {i + 1: r.get('name', '') for i, r in recs.items()}
-    lv = level_tables(os.path.join(game, 'LEVEL.GLL'), names)
-    who = {'车芸': 1, '嬴诗': 2, '桓远之': 3}
-    growth = {who[k]: [[row[c] for c in list(row)[:14]] for row in rows] for k, rows in lv['growth'].items()}
-    exp = [[r['等级 level'], r['升级所需经验 exp_to_next(推测)']] for r in lv['exp_table']]
+def _common(game, ext, objs):
+    """两作共用: 战场 (BattleField.dat 布局相同) / ATK 招式演出 / 物品大图标"""
     # 战场
     bf = json.load(open(os.path.join(ext, 'text', 'battlefields.json')))['battlefields']
     battlefields = {}
@@ -248,6 +236,46 @@ def main(game, ext):
             d = dirs.get(tsw[h['fr'] // 3000], {}).get(h['fr'] % 3000)
             if d and os.path.exists(os.path.join(ext, 'ui', d, '%03d.png' % h['aps'][0])):
                 o['icon'] = 'ui/%s/%03d.png' % (d, h['aps'][0])
+    return battlefields, atk
+
+
+def main_swd4(game, ext):
+    """黑龙: ObjData 是另一套格式 (tools/objdata_swd4.py, read_Item 0x404f60); 成长按公式现算,
+    LEVEL.GLL 只有 4 段 (段 = 队员槽, tools/level_swd4.py); 没有法宝修练表 / 技术点表"""
+    import objdata_swd4 as OD
+    import level_swd4 as LV
+    raw = OD.load(os.path.join(game, 'ObjData.GLL'))
+    objs = {int(n): r for n, r in raw.items() if r.get('kind') in (1, 2, 3)}
+    battlefields, atk = _common(game, ext, objs)
+    segs = LV.level_gll(os.path.join(game, 'LEVEL.GLL'))
+    out = {'game': 'swd4', 'battlefields': battlefields, 'objs': objs, 'level_segments': segs, 'atk': atk,
+           'ai': ai_scripts(game), 'figtalk': figtalk(game)}
+    with open(os.path.join(ext, 'game', 'battle.json'), 'w', encoding='utf-8') as f:
+        json.dump(out, f, ensure_ascii=False, separators=(',', ':'))
+    print('黑龙: 战场 %d, 记录 %d, ATK %d, AI %d, FIGTALK %d' % (len(battlefields), len(objs), len(atk), len(out['ai']),
+                                                           len(out['figtalk'])))
+
+
+def main(game, ext):
+    use_game(game)
+    AI.use_game(game)
+    if gameid.detect(game) == 'swd4':
+        return main_swd4(game, ext)
+    recs = load_objdata(os.path.join(game, 'ObjDATA.GLL'))
+    objs = {i + 1: obj_record(r) for i, r in recs.items() if r.get('kind') in (1, 2, 3)}
+    # 说明用简体版 (text/objdata.json 的 desc_simplified, index = ObjDATA 下标)
+    simp = {int(x['index']): x for x in json.load(open(os.path.join(ext, 'text', 'objdata.json')))}
+    for i, o in objs.items():
+        x = simp.get(i - 1, {})
+        o['desc'] = x.get('desc_simplified') or o.get('desc', '')
+        if x.get('name_simplified'):
+            o['name'] = x['name_simplified']
+    names = {i + 1: r.get('name', '') for i, r in recs.items()}
+    lv = level_tables(os.path.join(game, 'LEVEL.GLL'), names)
+    who = {'车芸': 1, '嬴诗': 2, '桓远之': 3}
+    growth = {who[k]: [[row[c] for c in list(row)[:14]] for row in rows] for k, rows in lv['growth'].items()}
+    exp = [[r['等级 level'], r['升级所需经验 exp_to_next(推测)']] for r in lv['exp_table']]
+    battlefields, atk = _common(game, ext, objs)
     # 法宝修练表 (LEVEL.GLL 条目 4-19): 法宝编号 → 5 级 [所需修练值, 参数...] (参数为数值编码, 同 Formula.amount)
     refine = {}
     for i, o2, d in read_level(os.path.join(game, 'LEVEL.GLL')):

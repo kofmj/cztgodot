@@ -43,6 +43,7 @@ var _alpha_to := 1.0
 var _alpha_step := 0.0
 var _acc := 0.0
 var is_player := false
+var map_actor := false          # 地图角色表里的角色 (Field._spawn); 战斗单位 / 预览模型不是 (见 _act_frozen)
 var expr_act := 0              # 表情 (set_expression 0x78): all_sys ACT 10001+ 与动作 QQ; 0 = 原脸
 var expr_qq := 0
 var _expr_frames: Array = []
@@ -58,7 +59,9 @@ static var _face_tex: Dictionary = {}
 ## set_pose / set_act / hide_actor / set_actor_flag3 先停掉并丢弃全部句柄 (0x46e16a)。例: 「秘密寶箱」粒子 2038 = 树下的发光点 (ACT 16002 动作 5)
 var _er_pending := false
 var _er_ems := {}                # slot → [FxEmitter, 停止帧]
+var _er_frozen: Array = []       # 被覆盖句柄后仍在发射的旧发射器 (_er_retire)
 var held: Array = []            # 手持物 [物品, qq, 挂点] (set_weapon_model 0x8a); 空 = 没拿东西
+var held_shown := true          # 黑龙战斗: 单位 +0x17b0 & 8 (FIGTALK 0x3c) 时不画手持武器 (SWD4 0x4535aa), 见 show_held; 苍之涛不改它
 var _held_node: Node3D
 
 
@@ -145,10 +148,27 @@ var tint := Color.WHITE      # 状态染色 (战斗 0x432a6a: 毒 1E A0 00 / 石
 var _xf_orig := {}           # 材质 → [albedo_color, transparency, blend_mode] 原值
 
 
+## 黑龙: 世界地图上 ACT 51 (载具) 每次绘制把模型偏移 Y (+0x260, ACT 指令 PD 写的那一项) 覆写成 700 (0x49695e), 模型浮在离地 7 米处;
+## 位置和碰撞不变 (任何 ACT 51 的角色都这样, 不只主控)。苍之涛没有
+func _pd_y_override() -> float:
+	if act == 51 and Game.profile.get("vehicle_acts", []).has(51) and field and field.has_method("map_flags") and field.map_flags() & 0x80:
+		return 700.0
+	return NAN
+
+
 func _apply_xform() -> void:
 	if not _groups.has(_cur_g):
 		return
 	var n: Node3D = _groups[_cur_g]
+	var pd_y_override := _pd_y_override()
+	if not is_nan(pd_y_override):
+		var rw: Array = []
+		for r0 in _xform:
+			if int(r0[0]) <= int(pose_tick):
+				rw = r0
+		if rw.is_empty():
+			n.transform = Transform3D(Basis(), Vector3(0, pd_y_override * 0.01, 0))
+			return
 	var row: Array = []
 	if not _xform.is_empty():
 		var f := int(pose_tick)
@@ -166,7 +186,7 @@ func _apply_xform() -> void:
 	var sc := Vector3(float(row[1]), float(row[2]), float(row[3]))
 	# 原版 Ry(θ) 是标准右手 Ry(−θ) (0x4135a5), 与朝向的换算一致; Rx 是标准 Rx(+θ) (0x4134d8)
 	var r := Basis(Vector3.UP, deg_to_rad(-float(row[8]))) * Basis(Vector3.RIGHT, deg_to_rad(float(row[7])))
-	var pd := Vector3(float(row[4]), float(row[5]), float(row[6])) * sc * 0.01
+	var pd := Vector3(float(row[4]), float(row[5]) if is_nan(pd_y_override) else pd_y_override, float(row[6])) * sc * 0.01
 	n.transform = Transform3D(r * Basis.from_scale(sc), r * pd)
 	var xf := int(row[14]) & 0xF if row.size() > 14 else 0
 	_set_xf_color(n, Color8(int(row[11]), int(row[12]), int(row[13]), int(row[10])), xf)
@@ -236,6 +256,34 @@ func hold_at(frame: int) -> void:
 		_ap.pause()
 
 
+## ---- 黑龙事件指令用到的角色状态 (苍之涛不写这些, 保持默认值时行为不变) ----
+## 0x16 set_anim_speed (SWD4 0x40b8d2): 动画块 +0xaa = 每走一步后多停的 tick 数 (0x43719f / 0x4382db 倒数), 即每帧显示 n+1 tick;
+##   同时置 +0x7c bit0 锁定: 换动作时 0x436d60 清动画块但保留 +0xaa (0x436f41), ACT 自己的速度指令也不再覆盖 (0x43784c)
+var frame_hold := 0
+var _hold_lock := false
+## 0xa8 play_actor_action (0x40f9f9): +0x178 = 下一个动作 | 0x8000; 非循环动作播到 2O (动画块 +0xc0 bit0, 0x4371e9) 后
+##   0x4970b4 把 +0x296 换成它并写常驻表 (0x495840)。-1 = 没有
+var next_pose := -1
+## +0x1a8 (常驻表记录 +4, 进图 0x406d02 载入): bit0 = 事件结束 (0xffff, 0x417373) 时不清表情、不复位动作 / 朝向 (0x87 置 / 0xaa 清)
+var st1a8 := 0
+## +0x66d: 被交谈时置 1 并把朝向存进 +0x1ac (0x4adae2 / 0x4adaf9); 事件结束时 1 = 平滑转回、0 = 立刻转回, 其它值不转 (0x41743b)
+var flag_66d := 0
+var saved_facing := 0.0
+## 0x6e actor_move_to: +0xb4 起的抛物线插值块 (0x4cd230), 见 start_arc
+var arc: Dictionary = {}
+## 黑龙 0x89 actor_path_to (0x4150cd): 路径走完时 +0x296 = 第 5 个操作数, 朝向 = 第 6 个 (第 7 个 = 1 时平滑转身) (0x494a05–0x494ad2)
+var path_end_pose := -1
+var path_end_facing := -1.0
+var path_end_smooth := false
+
+
+func set_frame_hold(n: int) -> void:
+	frame_hold = maxi(n, 0)
+	_hold_lock = true
+	if _ap:
+		_ap.speed_scale = CLIP_TICK / TICK * _fit / float(1 + frame_hold)
+
+
 func play(q: int, force_loop := false) -> void:
 	if OS.get_cmdline_user_args().has("--trace-play") and (id == 1 or id == 2 or id == 2020):
 		print("PLAY f=%d q=%d from %s" % [Engine.get_process_frames(), q, str(get_stack().slice(1, 3).map(func(x): return "%s:%d" % [x.function, x.line]))])
@@ -244,6 +292,8 @@ func play(q: int, force_loop := false) -> void:
 	_pose_wrapped = false
 	_idle_next = false
 	_hold = false
+	if not _hold_lock:
+		frame_hold = 0
 	var pm: Dictionary = meta.get("poses", {}).get(str(q), {})
 	if pm.is_empty():
 		return
@@ -278,11 +328,14 @@ func play(q: int, force_loop := false) -> void:
 		_fit = 1.0
 		if pm.get("fit", false) and int(pm.ticks) > 0 and anim.length > 0.0:
 			_fit = anim.length / (float(pm.ticks) / 35.0)
-		_ap.speed_scale = CLIP_TICK / TICK * _fit
+		_ap.speed_scale = CLIP_TICK / TICK * _fit / float(1 + frame_hold)
 		_ap.play(str(pm.clip), 0.0)
 		# 立刻套用新动作的第一帧: 否则要等下一帧才更新, 这一帧骨架停在绑定姿势 (reset_bone_poses 之后),
 		# 绑定姿势和动作差很多的模型会闪一下 (例: 雷神 2020 被打 / 回待机时整个往上跳一帧)
 		_ap.seek(0.0, true)
+		_frozen_on = _act_frozen()
+		if _frozen_on:   # 黑龙 ACT 不执行的角色: 换动作时只跑到第一帧 (见 _act_frozen)
+			_ap.pause()
 	_apply_xform()
 
 
@@ -328,8 +381,16 @@ func _attach_held() -> void:
 		(aps[0] as AnimationPlayer).get_animation("held").loop_mode = Animation.LOOP_LINEAR
 		(aps[0] as AnimationPlayer).play("held")
 	HELD_MORPH.attach(n, hp)   # 逐帧 UV 动画 (例 解封轩辕剑 4115 剑身光流)
+	n.visible = held_shown
 	_held_node = n
 	_shadow_mis.clear()
+
+
+## 显示 / 隐藏手持物 (不卸下; 换模型组重挂时保持)
+func show_held(on: bool) -> void:
+	held_shown = on
+	if is_instance_valid(_held_node):
+		_held_node.visible = on
 
 
 ## 表情 (0x78, 应用于 0x46b10d): 把模型材质表第 slot 格 (脸) 的贴图换成表情 ACT 当前帧的头部贴图; act = 0 恢复
@@ -338,7 +399,8 @@ func set_expression(a: int, q: int) -> void:
 	expr_act = a
 	expr_qq = q
 	_expr_frames = []
-	if a > 0:
+	# 黑龙 (0x4142f9 同苍之涛写 +0x4bc / +0x4be, act = 0 清 +0x428 起 0x114 字节; 绘制 0x496d13 同 0x46b38d, 只是材质格固定 5, 见 _face_slot)
+	if a > 0 and Game.has_feature("faces"):
 		if _faces.is_empty():
 			var p := Game.extracted_dir.path_join("game/faces.json")
 			if FileAccess.file_exists(p):
@@ -352,6 +414,8 @@ func set_expression(a: int, q: int) -> void:
 
 
 func _face_slot() -> int:
+	if Game.profile.has("face_slot"):   # 黑龙 0x496d27: 不看 ACT, 一律第 5 格
+		return int(Game.profile.face_slot)
 	if act in [4, 5, 0x22, 0x23]:
 		return 6
 	if act in [10, 0x28, 0x2b]:
@@ -367,10 +431,14 @@ static var _swap_tex: Dictionary = {}
 
 
 func _apply_swaps(n: Node, g: int) -> void:
+	if not Game.has_feature("tex_swaps"):
+		return
 	if _swaps.is_empty():
 		_swaps = {"_": true}
-		if FileAccess.file_exists("res://data/tex_swaps.json"):
-			var d: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/tex_swaps.json"))
+		# 黑龙的表 (MAPS.DAT 第 19 段, 0x406ac7 / 查表 0x408c20) 跟提取结果走: <提取目录>/game/tex_swaps.json
+		var sp: String = Game.extracted_dir.path_join(str(Game.profile.tex_swaps_file)) if Game.profile.has("tex_swaps_file") else "res://data/tex_swaps.json"
+		if FileAccess.file_exists(sp):
+			var d: Variant = JSON.parse_string(FileAccess.get_file_as_string(sp))
 			if d is Dictionary:
 				_swaps.merge(d)
 	var rows: Array = _swaps.get(str(act), [])
@@ -494,6 +562,120 @@ func xb() -> Array:
 	return bb if bb.size() >= 6 else [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
+## 黑龙平滑转身 (事件 0x18 / 0x76 / 0x83 的 w = 1, 处理 0x40bb02 / 0x413dda / 0x4147f3): 置 +0x1a4 |= 0xc0000, 目标角度写 +0x1b4,
+## 0x499a20 按最短方向定步长 ±5°; 逐帧推进 (0x4afc2f, 按逻辑帧): 转动中角色带 pose_mask 标志就保持动作 8, 转到后改回动作 0。
+## 苍之涛不走这里 (转身是立即的)。步长按逻辑帧 (35 帧/秒) 未与原版帧率逐一核对
+var turn_t := -1.0               # 转身目标角度 (+0x1b4); < 0 = 没在转
+var _turn_mask := 0
+
+
+func turn_smooth(deg: float, pose_mask: int) -> void:
+	turn_t = fposmod(deg, 360.0)
+	_turn_mask = pose_mask
+	if flags & pose_mask and pose != 8 and has_pose(8):
+		play(8)
+
+
+func turning() -> bool:
+	return turn_t >= 0.0
+
+
+func _tick_turn() -> void:
+	if turn_t < 0.0:
+		return
+	var diff := fposmod(turn_t - facing + 180.0, 360.0) - 180.0
+	if absf(diff) <= 5.0:
+		set_facing(turn_t)
+		turn_t = -1.0
+		if flags & _turn_mask and pose != 0:
+			play(0)
+		return
+	set_facing(facing + signf(diff) * 5.0)
+
+
+## 黑龙路径走完 (0x4949d8 起, 路径记录标志 0x80000000): 清 +0x1a4 的 0x200000 (0x494ae3, 事件 0xa0 置的「走路不转向」);
+## 0x89 记的结束动作 / 朝向 (0x494a2b–0x494ad2: 标志 0x20 → +0x296 = 记录 +0x10; 0x10 → 平滑转到 +0x12, 否则直接写朝向)。苍之涛不走这里
+func _path_done_swd4() -> void:
+	if not State.is_swd4():
+		return
+	flags &= ~0x200000
+	flags |= 0x20   # 0x494aff: 路径走完, ACT 交回逻辑循环每 tick 推进
+	# 路径走完 0x494a05: +0x174 = 当前动作 +0x296 (标志 0x20 时为结束动作), +0x296 = 0, 这一拍不调 ACT 0x436d60, 画面不变。
+	# 下一逻辑拍 0x4afec5 (同一拍里在事件 0x417ed0、路径 0x494990 之前): +0x174 ≠ 0 且无 +0x1a4 & 0x80000000 → +0x296 = +0x174, 再推进 ACT,
+	# 动作原样保留。跳过还原的: 标志 0x1 (0x4afb74) / 0x4000 (0x4afebf, 可对话 NPC) / 0x80000000 → 0 号生效 = 站立。
+	# 例: 韩国古墓 13007 石按钮 2219/2220 (ACT 31 动作 3, 标志 0x8E0) 下沉 100 后仍是按钮; 0 号是博浪沙投石机。主角不在此列 (操控代码 0x4ada81 另管 +0x174)
+	if not is_player and pose != 0 and not flags & (0x1 | 0x4000 | 0x80000000):
+		_idle_next = false
+	if has_meta("path_cam"):   # 路径标志 2 (0xab): 只在路径进行中每帧设注视点 (0x49515e), 走完就不再跟
+		remove_meta("path_cam")
+		if field.cam and field.cam.follow == self:
+			field.cam.follow = null
+	if path_end_pose >= 0:
+		_idle_next = false
+		if pose != path_end_pose:
+			play(path_end_pose)
+		if path_end_smooth:
+			turn_smooth(path_end_facing, 0x2000 | 0x8000)   # 0x494a83: +0x1a4 |= 0xc0000, 目标 +0x1b4, 0x499a20
+		else:
+			turn_t = -1.0
+			set_facing(path_end_facing)   # 0x494ad2: +0x1b0 = 角度
+		path_end_pose = -1
+
+
+## 黑龙 0x6e actor_move_to (0x413215): 置 +0x1a4 |= 0x1000000, 块 +0xb4 = 起点 (当前位置), +0xc4 = 终点, +0xec = v0 (第 5 个操作数), +0xfc = 1.0;
+## +0xe4 / +0xe8 (块 +0x30 / +0x34) 不写 (结束或碰撞时整块 0x6c 字节清零, 所以是 0); +0x110 (块 +0x5c, 已初始化) 不清 —— 移动中再下指令只换起终点
+func start_arc(tgt: Vector3, v0: float) -> void:
+	flags |= 0x1000000
+	var keep := arc.duplicate()
+	arc = keep
+	arc.s = gpos
+	arc.t = tgt
+	arc.v = v0
+	arc.g = 1.0
+	if not arc.has("init"):
+		arc.init = false
+		arc.n = 0.0
+
+
+## 每逻辑帧 (0x4afea0 → 0x4b02c0 → 0x4cd230): 第一次: vy = v0, y = 起点 y, T = 2·g·v0, T += 2·(起点 y − 终点 y)/T;
+## 之后每帧 xz (连同 y) = 起点 + (终点 − 起点)·n/T (0x420300), 再 y = 上帧 y + vy, vy −= g; n += 1;
+## n ≥ T 时 y ≤ 终点 y → y = 终点 y, 结束 (清 0x1000000 和整块); 否则 n −= 1 继续落。
+## 没结束时原版还做一次零位移的 0x4922d0 再把 y 改回插值值 (等于不动), 这里省略
+func _tick_arc() -> void:
+	if not flags & 0x1000000:
+		arc = {}
+		return
+	var s: Vector3 = arc.s
+	var t: Vector3 = arc.t
+	if not arc.init:
+		arc.vy = float(arc.v)
+		arc.y = s.y
+		var tt := 2.0 * float(arc.g) * float(arc.v)
+		tt = 2.0 * ((s.y - t.y) / tt) + tt
+		arc.T = tt
+		arc.init = true
+	var out := s + (t - s) * (float(arc.n) / float(arc.T))
+	var v0 := float(arc.vy)
+	arc.vy = v0 - float(arc.g)
+	out.y = v0 + float(arc.y)
+	arc.y = out.y
+	arc.n = float(arc.n) + 1.0
+	var done := false
+	if float(arc.n) >= float(arc.T):
+		if out.y <= t.y:
+			out.y = t.y
+			done = true
+		else:
+			arc.n = float(arc.n) - 1.0
+	gpos = out
+	position = field.to_world(gpos)
+	if done:
+		flags &= ~0x1000000
+		arc = {}
+	elif arc.get("cam", false) and field.cam:
+		field.cam.set_target(gpos + Vector3(0, 100, 0))   # 0x4b03cf: [0x55ecb8] 是这个角色 → 镜头注视点 = 位置 + (0, 100, 0) ([0x512440])
+
+
 static func facing_of(d: Vector3) -> float:
 	return rad_to_deg(atan2(d.x, -d.z))
 
@@ -516,6 +698,8 @@ func walk_to(p: Vector3, spd: float, pose_q := -1) -> void:
 	path = [p]
 	speed = spd
 	walk_pose = pose_q
+	if State.is_swd4():
+		flags &= ~0x20   # 黑龙路径开始 0x494490 (0x4944dc) 清 0x20; 走动中由移动函数推进 ACT, 走完 0x494aff 再置位
 	if walk_pose >= 0 and pose != walk_pose:
 		play(walk_pose)
 
@@ -579,6 +763,14 @@ func _sync_shadow() -> void:
 
 
 func _process(delta: float) -> void:
+	_acc += delta
+	var ticks := int(_acc / TICK)
+	_acc -= ticks * TICK
+	process_actor_frame(ticks)
+
+
+## 地图角色共用地图的逻辑拍, 让脚本同时移动的浮台和乘员在同一画面帧更新。
+func process_actor_frame(ticks: int) -> void:
 	_sync_shadow()
 	# 走到终点后下一帧才回站立: 脚本 wait_move 后紧接的 set_pose 先执行 (process_frame 信号在 _process 之前), 这时就不用切了。
 	# 否则多画一帧 0 号动作, 像电梯 ACT 15014 的 0 号是另一个模型, 到层时门会闪一下
@@ -586,29 +778,38 @@ func _process(delta: float) -> void:
 		_idle_next = false
 		if pose != 0 and has_pose(0):
 			play(0)
-	_acc += delta
-	while _acc >= TICK:
-		_acc -= TICK
+	for i in ticks:
 		_tick()
 
 
 func _tick() -> void:
 	_tick_expr()
+	_tick_turn()
 	_pose_sounds()
 	if _layer_ap:
 		_tick_layer()
-	if not _hold:
-		pose_tick += 1.0
-	if pose_loop and pose_tick >= pose_len:
-		pose_tick = 0.0
-		_pose_wrapped = true
-		_er_pending = not meta.get("poses", {}).get(str(pose), {}).get("er", []).is_empty()   # VO 回到动作开头, ER 再执行一次
+	var frz := _act_frozen()
+	_sync_frozen(frz)
+	if not frz:   # 黑龙: ACT 不执行的角色动作帧不走、不播完换动作、VO 不循环 (见 _act_frozen)
+		if not _hold:
+			pose_tick += 1.0 / float(1 + frame_hold)
+		if next_pose >= 0 and not pose_loop and pose_tick >= pose_len:
+			var nq := next_pose   # 黑龙 0x4970b4: 播完 (2O) → 换成 +0x178 记的动作, 并写常驻表
+			next_pose = -1
+			play(nq)
+			State.actor_rec(id).pose = nq
+		if pose_loop and pose_tick >= pose_len:
+			pose_tick = 0.0
+			_pose_wrapped = true
+			_er_pending = not meta.get("poses", {}).get(str(pose), {}).get("er", []).is_empty()   # VO 回到动作开头, ER 再执行一次
 	_tick_er()
-	if not _xform.is_empty() or (_groups.has(_cur_g) and (_groups[_cur_g] as Node3D).transform != Transform3D.IDENTITY):
+	if not _xform.is_empty() or act == 51 or (_groups.has(_cur_g) and (_groups[_cur_g] as Node3D).transform != Transform3D.IDENTITY):
 		_apply_xform()
 	if not is_equal_approx(alpha, _alpha_to):
 		alpha = move_toward(alpha, _alpha_to, _alpha_step)
 		_apply_alpha()
+	if not arc.is_empty():
+		_tick_arc()
 	if path.is_empty():
 		return
 	var tgt: Vector3 = path[0]
@@ -625,6 +826,7 @@ func _tick() -> void:
 			if path.is_empty():
 				walk_pose = -1
 				_idle_next = true
+				_path_done_swd4()
 		return
 	var d := Vector3(tgt.x - gpos.x, 0, tgt.z - gpos.z)
 	if d.length() <= speed:
@@ -635,6 +837,7 @@ func _tick() -> void:
 			# 原版路径走完 (0x469f18, 路径标志 0x80000000): 动作 +0x296 清 0 = 站立, 并重播动画 (+0x1a4 |= 0x20)。
 			# 脚本常写「set_pose 4 → walk_to → wait_move」后不再设动作 (例: 事件 12 车芸走到端木老人面前), 靠这里停下
 			_idle_next = true
+			_path_done_swd4()
 		return
 	if not flags & NO_TURN_WALK:
 		face_point(tgt)
@@ -746,6 +949,40 @@ func _tick_layer() -> void:
 			g.visible = at
 
 
+## 黑龙: 角色标志 (+0x1a4) 没有 0x20 时, 逻辑循环 0x4afae0 不调用 ACT 播放器 0x436d60 (0x4b003d / 0x4b00e3 / 0x4b0189 `test 0x20`),
+## 只在载入地图时执行一次 (0x406ef3 / 0x407387), 换动作 (play_actor_action 0xa8) 才 |= 0x20 再推进。所以 ER 只写一次 → 只建一个发射器。
+## 模型帧 (+0x29e) 只由 ACT 的 AP 写 (0x4373cc, 全 exe 唯一写入点), 所以模型也停在载入那一次执行的第一帧。
+## ACT 另外还会被调用的情况 (这时照常推进): 走路径时由移动函数每 tick 调 (0x4943bb / 0x494416 / 0x49442a / 0x49447e);
+## 平滑转身 (+0x1a4 & 0x40000) 时逻辑循环每 tick 调 (0x4afb8f → 0x4afe7e)。
+## 0x20 置位: set_act 0x14 (0x40b521) / set_pose 0x15 (0x40b780) / 0xa8 (0x40fb49) / 0x2b w≠0 (0x40da93) / 路径走完 (0x494aff);
+## 清位: 路径开始 0x494490 (0x4944dc; 0x1d / 0x1e / 0x1f / 0x89 调用后又各清一次 0x40c431 / 0x40c68e / 0x40d312 / 0x4152c9) /
+## 0x2b w=0 (0x40dade) / 0x7a · 0xffff 只清主角 (0x4144d5 / 0x4172a9 / 0x417640)。常驻表 +0x16 只有 0x2b 会写 → 换图回来又从记录的标志开始。
+## 主角不在这里冻结: 我们的主角标志不是从常驻表来的 (_spawn_player), 由走动 / 站立代码自己播。
+## 只管地图角色 (逻辑循环 0x4afae0 遍历的地图角色表); 战斗单位也用 FieldActor, 由 ATK 驱动, 不冻结。
+## 例: 地上物品 ACT 30 动作 13 / 14 (605 个, 常驻表标志都没有 0x20, 如 12101 的 4032 = 0x6C4): ER (0, 108, 1) 只生成一个
+## 持续发射的「水面閃爍」(帧号停在 0, 停止帧 1 等不到), 原版稳定闪烁; 以前每 tick 新建一个, 几秒就叠成白条。
+## 苍之涛同样有这个判断 (0x47cc98 / 0x47cc9c `test 0x20` → 0x41d1e3), 树下发光点 16002 动作 5 (78 个没有 0x20) 原版也只建一次;
+## 我们苍之涛仍是每 90 tick 重建 (停止帧 89 在动作内, 画面几乎一样), 按要求未改。模型动画是否也该停住未改 (只管 ER)。
+func _act_frozen() -> bool:
+	return map_actor and State.is_swd4() and not (flags & 0x20) and not is_player and path.is_empty() and turn_t < 0.0
+
+
+var _frozen_on := false
+
+
+## 冻结时动画播放器停在当前位置 (载入 / 换动作时 play() 已套用第一帧); 解冻 (0x20 置位、开始走路 / 转身) 从停的位置接着播
+func _sync_frozen(frz: bool) -> void:
+	if frz == _frozen_on:
+		return
+	_frozen_on = frz
+	if _ap == null:
+		return
+	if frz:
+		_ap.pause()
+	elif not _hold and _ap.assigned_animation != "":
+		_ap.play()
+
+
 ## 挂点粒子: 角色画出来时 (不隐藏) 才生成 / 检查停止 (原版只在绘制 0x46b10d 里做)
 func _tick_er() -> void:
 	if hidden or not is_visible_in_tree():
@@ -756,11 +993,14 @@ func _tick_er() -> void:
 		for e in pm.get("er", []):
 			var em := _spawn_er(int(e[0]), int(e[1]))
 			if em:
+				_er_retire(int(e[0]))
 				_er_ems[int(e[0])] = [em, int(e[2])]   # 同一挂点的旧句柄直接覆盖 (0x46e0cc), 不停旧的
 	if _er_ems.is_empty():
 		return
 	var aps: Array = pm.get("aps", [])
 	var fr := int(aps[mini(int(pose_tick), aps.size() - 1)]) if aps.size() else int(pose_tick)
+	if _act_frozen():   # ACT 只在载入 / 换动作时跑到第一帧, 当前帧号 (+0x29e = AP) 停在第一个 AP
+		fr = int(aps[0]) if aps.size() else 0
 	for k in _er_ems.keys():
 		var h: Array = _er_ems[k]
 		if not is_instance_valid(h[0]):
@@ -802,6 +1042,26 @@ func _spawn_er(slot: int, pid: int) -> FxEmitter:
 ## (用户反馈: 房间地上有闪光却调查不到, 读档后正常)
 func _exit_tree() -> void:
 	clear_er()
+	for em in _er_frozen:   # 换图: 原版 0x4688b8 → 0x493830 清空整个粒子管理器, 被覆盖的旧发射器也在这时才结束
+		if is_instance_valid(em):
+			(em as FxEmitter).emitting = false
+	_er_frozen.clear()
+
+
+## 0x46e0cc 覆盖旧句柄: 旧发射器不停、发射点冻结 (FxEmitter.freeze); 同一点同参数的合并成一个 (只为性能, 见 merge_from);
+## 原版发射器个数没有上限, 合并数很大时只逐个模拟一部分、其余画平稳分布的平均场 (FxEmitter.eff_mult)
+func _er_retire(slot: int) -> void:
+	var h: Array = _er_ems.get(slot, [])
+	if h.is_empty() or not is_instance_valid(h[0]) or not (h[0] as FxEmitter).emitting:
+		return
+	var old: FxEmitter = h[0]
+	old.freeze()
+	_er_frozen = _er_frozen.filter(func(x): return is_instance_valid(x) and (x as FxEmitter).alive())
+	for f in _er_frozen:
+		if (f as FxEmitter).can_merge(old):
+			(f as FxEmitter).merge_from(old)
+			return
+	_er_frozen.append(old)
 
 
 func clear_er() -> void:

@@ -24,7 +24,7 @@ export function OrigInfo({ e, hasProject, snapMap }: { e: StoryEvent | null; has
         <dl className="grid grid-cols-[4.5rem_1fr] gap-x-2 gap-y-1.5">
           <dt className="text-muted-foreground">地点</dt>
           <dd>{snapMap ?? e.map}{snapMap ? <span className="text-xs text-emerald-300"> （剧情快照）</span> : e.mid ? <span className="text-muted-foreground"> · {e.mid}</span> : null}</dd>
-          {e.reached && <><dt className="text-muted-foreground">游玩时间</dt><dd>{Math.floor(e.time / 3600)} 小时 {Math.floor((e.time % 3600) / 60)} 分（自动通关）</dd></>}
+          {e.reached && e.time > 0 && <><dt className="text-muted-foreground">游玩时间</dt><dd>{Math.floor(e.time / 3600)} 小时 {Math.floor((e.time % 3600) / 60)} 分（自动通关）</dd></>}
           {e.trig && <><dt className="text-muted-foreground">触发</dt><dd>{e.trig}</dd></>}
           {e.talk > 0 && <><dt className="text-muted-foreground">对白</dt><dd>{e.talk} 句</dd></>}
         </dl>
