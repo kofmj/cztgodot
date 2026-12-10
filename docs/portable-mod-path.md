@@ -133,48 +133,49 @@ battle 作者加的是物理插值/遮挡物/调试 HUD，main_menu 作者改动
 前提：`D:\AI\Work\test\tools-bin\gdre\`（GDRE v2.7.4）与项目 venv 的 `zstandard` 可用。
 （用 `cztgodot\.venv\Scripts\python.exe` 跑，PATH 里裸 python 没有 zstandard。）
 
-### 路线 P —— 运行时补丁 pck（当前主用）
+### 路线 P —— 离线补丁工具（当前主用）
 
 ```text
 P① make win
     → out/win/czt.pck 是「上游源码 + boot/pad/portable/guide_panel」的纯净导出, 不含任何注入。
-    拷入 game\czt.pck (回滚点: 先 copy 一份 czt.pck.beforepatch_<日期>)。
+    这就是分发给用户的基准 pck (或用户手上已有的那份)。
 
 P② make patch   (= tools/make_patch_pck.py <GDRE> out/patch/czt-patch.pck --godot=<引擎>)
-    编译 17 个脚本成 .gdc, 用 PCKPacker 打成 patches/czt-patch.pck:
+    编译 17 个脚本成 .gdc, 用 PCKPacker 打成 czt-patch.pck (约 614 KB):
       14 个 vendor/lazy-patch (懒人补丁作者改动) + pad.gd + portable.gd + field/guide_panel.gd
-    路径必须是 res://scripts/xxx.gdc, 与主 pck 条目一字不差, 否则覆盖不上。
+    路径必须带 res:// 前缀, 与主 pck 条目一字不差。
 
-P③ 拷入 game\patches\czt-patch.pck。游戏启动即叠加, 日志打印 [PATCH] 已叠加 czt-patch.pck。
-
-P③' 想只要一个 pck (离线合并, 发行包默认走这条):
-    python tools\apply_patch_pck.py <GDRE目录> game\czt.pck out\patch\czt-patch.pck
-    把补丁里 17 个 .gdc 真的写进主 pck (GDRE --pck-patch 逐个注入, 约 1 分钟),
-    原 pck 自动备份成 czt.pck.orig。产出的 pck 单独拷进游戏目录就能用, 不需要 patches 目录。
-    两种方式游戏行为完全一致; 合并后再放 patches 也只是同内容覆盖一次, 无害。
+P③ 用户侧一键补丁: czt-patch-tool.exe
+    源码 tools/patch_tool_rs/main.rs (Rust, 纯 std), 编译:
+      rustc -O -C strip=symbols -o czt-patch-tool.exe tools/patch_tool_rs/main.rs
+    产物 323 KB, 不依赖 GDRE / Godot / Python。
+    双击 → 菜单 [1] 打补丁: 把 czt-patch.pck 的脚本写进 czt.pck, 原文件备份成 czt.pck.orig。
+    菜单 [2] 恢复原版; [3] 打完直接启动游戏。命令行: --apply / --restore。
 
 P④ 验证:
-    - 日志有 [PATCH] 已叠加 + MODS ["..."] 正常 (mod_manager 被替换 → ROOT 走 Portable 才找得到 mods)
+    - 补丁后 czt.pck 冒烟: MODS [...] 正常 + TITLE + 0 SCRIPT ERROR
     - 反编译补丁 pck 做 16 项特征断言 (见 V④ 清单; tools/unpack_patch.py 直接吃补丁 pck)
-    - 删掉 patches\ 目录再启动 = 纯净上游行为 (回退/对照用)
+    - --restore 后字节回到原大小, 游戏照常跑 (纯净上游行为)
 
 上游更新时:
     git merge origin/main → 命中 vendor 14 文件则按 V① 三方合并 → make win + make patch 重出两件套。
-    用户侧只需替换 czt.pck; patches\czt-patch.pck 在补丁重出前也照常生效 (它按路径覆盖, 与主 pck 内容无关)。
+    用户侧只换 czt.pck (或只换 czt-patch.pck), 再跑一次工具。
 ```
 
-**为什么挂在 `boot.gd` 的 `_init` 里（关键坑，实测）**：
-- `_ready` → 太晚：整棵 autoload 树就绪才触发，Game/Mods/Pad 的脚本早已加载并缓存，
-  补丁只对之后加载的场景脚本生效（title 变了、MODS 没变）。
-- `_enter_tree` → 仍然太晚：实测同上（引擎在 add_child 之前就 load 了整批 autoload 脚本）。
-- `_init` → 有效：`Boot.new()` 时执行，早于 Game 的 load。实测 `MODS [PATCH]` 与
-  `TITLE [PATCH]` 同时出现，autoload + 场景脚本全部被替换。
-- 推论：**`boot.gd` 必须留在主 pck**（它正在运行，补丁换不掉自己），且必须是第一个 autoload。
+**PCK 改写细节（tools/pckfile.py，Python 参考实现）**：
+- Godot 4.4+ 的 pck: header 0x70 (`GDPC` + 版本 + `file_base` + `directory_offset`)，
+  文件表在**文件末尾**；条目里 `offset` 是**相对 file_base** 的偏移，不是绝对偏移
+  （踩过：按绝对偏移读会让所有文件错位，`global_script_class_cache.cfg` 直接解析失败）。
+- 替换脚本后数据长度变了，必须重排数据区并重算每个条目的 md5，否则引擎读到的内容错乱。
+- 上游官方 pck 里没有我们新增的 guide_panel / portable，工具会把它们**追加**进目录；
+  但 `class_name GuidePanel` 的注册信息在 `global_script_class_cache.cfg` 里，官方 pck 没有这条，
+  所以**补丁只保证在本项目导出的 czt.pck 上完整可用**。
 
-**为什么不用 `override.cfg` 注入 boot（让官方 pck 也能用）**：
-`override.cfg` 的 autoload 只认 `res://`（在 pck 里，官方 pck 没有 boot）或 `user://`（= APPDATA，
-破便携），且导出用 `script_export_mode=2`，发行模板没有 GDScript 编译器，**加载不了明文 .gd**。
-所以「官方 pck + 外置 boot」这条路走不通，主 pck 只能由我们导出。
+**为什么不用「运行时 load_resource_pack 叠加」（试过，放弃）**：
+- 挂载时机必须是 `boot.gd` 的 `_init`：`_ready` 和 `_enter_tree` 都太晚 —— 引擎在 add_child 之前
+  就把整批 autoload 脚本 load 了，补丁只能换掉之后加载的场景脚本（title 变了、mod_manager 没变）。
+- 但用户要的是「不动 pck、一键补丁、可恢复」，离线写进 pck 更直接，游戏目录也不会多出 patches 目录，
+  所以最终采用离线工具，运行时叠加那套代码已移除。
 
 ### 路线 V —— vendor 源码合并（备选 / 回退）
 
