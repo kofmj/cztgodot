@@ -405,8 +405,11 @@ func _load_paths() -> void:
 	if user.load(SETTINGS_PATH) == OK:
 		game_dir = user.get_value(sec, "game_dir", game_dir)
 		extracted_dir = user.get_value(sec, "extracted_dir", extracted_dir)
-	if Portable.root != "" and check_game_dir(game_dir) != "":
-		game_dir = Portable.root.path_join("orig")   # 便携包: 程序旁的 orig 就是原版目录 (音频); 设置里显式指定的有效目录优先
+	# 便携包: 程序旁的 orig 就是原版目录 (音频); 设置里显式指定的有效目录优先
+	# 这里不用 Portable 类 —— 补丁要能打进官方 pck, 那边没有这个全局类注册
+	var exe_dir := OS.get_executable_path().get_base_dir()
+	if DirAccess.dir_exists_absolute(exe_dir.path_join("orig")) and check_game_dir(game_dir) != "":
+		game_dir = exe_dir.path_join("orig")   # 便携包: 程序旁的 orig 就是原版目录 (音频); 设置里显式指定的有效目录优先
 	hd = user.get_value("video", "hd", false) if user.has_section("video") else false
 	var args := OS.get_cmdline_user_args()
 	for a in args:

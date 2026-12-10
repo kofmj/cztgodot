@@ -124,7 +124,12 @@ const MAX_MODEL_BYTES := 20 * 1024 * 1024
 ## 便携模式 (程序旁有 orig/) 落 <程序目录>/userdata/mods, 见 Portable
 var ROOT: String:
 	get:
-		return Portable.path_in("mods", Game.user_path("mods"))
+		# 便携: 程序旁有 orig/ 时落 <程序目录>/userdata/mods
+		# 不用 Portable 类 —— 补丁要能打进官方 pck, 那边没有这个全局类注册
+		var base := OS.get_executable_path().get_base_dir()
+		if DirAccess.dir_exists_absolute(base.path_join("orig")):
+			return base.path_join("userdata").path_join("mods")
+		return Game.user_path("mods")
 
 ## 找到的全部 mod (工坊菜单列表用): {id, name, version, author, description, kind: "dir"/"pod", path, size, fingerprint,
 ##   dev (命令行指定), enabled, status: "loaded" / "disabled" / "error", error, preview: PackedByteArray}

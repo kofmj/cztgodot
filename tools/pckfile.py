@@ -52,8 +52,15 @@ class Pck:
             off += 36
             items.append({"path": path, "offset": foff, "size": fsize,
                           "md5": md5, "flags": flags})
-        if off != len(b):
-            raise ValueError(f"目录解析后剩余 {len(b) - off} 字节, 格式与预期不符 (版本 {self.pack_version})")
+        # 目录尾部可能跟一段「结束标记」: GDRE 写回的 pck 是 8×00 + "GDPC" (共 12 字节),
+        # Godot 自己导出的一般没有。引擎两种都接受, 所以这里只记录、不报错, 重写时原样带回。
+        rest = b[off:]
+        if len(rest) <= 16 and (rest.rstrip(b"\x00").endswith(MAGIC) or rest.strip(b"\x00") == b""):
+            self.trailer = rest
+        elif rest:
+            raise ValueError(f"目录解析后剩余 {len(rest)} 字节, 格式与预期不符 (版本 {self.pack_version})")
+        else:
+            self.trailer = b""
         return items
 
     def read(self, path: str) -> bytes:
@@ -105,6 +112,7 @@ class Pck:
             out += struct.pack("<QQ", it["offset"], it["size"])
             out += it["md5"] + struct.pack("<I", it["flags"])
         out[0x20:0x28] = struct.pack("<Q", dir_off)
+        out += self.trailer                       # 原 pck 的目录结束标记 (没有就是空)
         return bytes(out)
 
 

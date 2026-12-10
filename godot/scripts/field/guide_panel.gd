@@ -1,4 +1,3 @@
-class_name GuidePanel
 extends CanvasLayer
 ## 创意工坊 tweaks.json guide: 大地图攻略面板 (原版没有; 字段见 mod_manager.gd 头部 guide 节)
 ## 布局 800×600: 左 200px 章节目录 (↑↓ 选 / 点击, 超长截断), 右侧正文按结构化 blocks 排版:

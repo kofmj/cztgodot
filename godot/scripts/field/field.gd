@@ -5,6 +5,8 @@ extends Node
 ## 数据: extracted/game/ (tools/export_game.py: events/*.json, maps.json, collision/, new_game.json, names.json;
 ##       tools/export_actors.py: actors/)
 
+const GuidePanel := preload("res://scripts/field/guide_panel.gd")   # 面板脚本; 不用 class_name —— 补丁要能打进官方 pck, 那里没有这个全局类注册
+
 const TICK := 1.0 / 35.0
 const RUN_SPEED := 14.0          # 跑 (默认) 14 单位/帧, 动作 12; R 切换走 5 单位/帧, 动作 4 (0x47c0bc)
 const WALK_SPEED := 5.0

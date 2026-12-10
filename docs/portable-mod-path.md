@@ -13,14 +13,15 @@
 第三方「懒人补丁包」整替 14 个脚本字节码、且基于旧版 main 编译——上游新修复只要涉及
 这 14 个脚本，打完补丁就在运行时被覆盖。现在有三套处理路线：
 
-**路线 P（当前主用，推荐）—— 运行时补丁 pck，不碰主 pck：**
-- 主 `czt.pck` 保持"上游源码 + 本仓库新增脚本"的**纯净导出**（`make win` 直接产物，不注入任何东西）。
-- 我们改过的 17 个脚本编译成**独立补丁包** `patches/czt-patch.pck`（约 600 KB），
-  由 `boot.gd` 在启动最早期 `load_resource_pack(..., true)` 叠加。
-- 上游更新时**只换主 pck，`patches/` 原样留着继续生效**；我们日常改脚本只重出 600 KB 补丁。
-- 构建：`make win`（主 pck）+ `make patch`（补丁），两步互不覆盖。
-- 限制：主 pck 必须含 `boot.gd`（挂载代码），所以**不能直接拿上游官方 pck 用**，要用我们导出的。
-- 细节见第 4 节「路线 P」；验证看日志 `[PATCH] 已叠加` + `MODS [...]` 正常。
+**路线 P（当前主用，推荐）—— 离线一键补丁，直接改写用户手上的 pck：**
+- 我们改过的脚本编译成**独立补丁包** `czt-patch.pck`（约 653 KB / 668 KB），
+  由用户侧单文件工具 `czt-patch-tool.exe`（Rust 323 KB，零依赖）**在游戏运行前**写进 `czt.pck`。
+- 打补丁前自动把原 pck 备份成 `czt.pck.orig`，菜单 [2] 一键恢复（实测恢复后 md5 与原版一致）。
+- **可以直接打在官方原版 pck 上**：不再依赖 `class_name`（改 preload / 内联），
+  并把被调用的宿主脚本（state / tianshu_prod / fame / pod_key）一起打进补丁，
+  新增脚本自带 `.remap`。官方 pck + 补丁实测：0 SCRIPT ERROR、MODS 正常、能进地图、攻略面板可开。
+- 上游更新时重出补丁即可；用户侧只换 `czt-patch.pck`（600 KB）再点一次。
+- 细节与四道坎见第 4 节「路线 P」；验证要分标题 / 进地图 / 开面板三段做。
 
 **路线 V（备选，保留）—— vendor 源码合并 + 整替注入：**
 - 补丁作者的全部改动（约 1600 行）已**源码级并入 `vendor/lazy-patch/`**（14 个 .gd，
@@ -133,16 +134,19 @@ battle 作者加的是物理插值/遮挡物/调试 HUD，main_menu 作者改动
 前提：`D:\AI\Work\test\tools-bin\gdre\`（GDRE v2.7.4）与项目 venv 的 `zstandard` 可用。
 （用 `cztgodot\.venv\Scripts\python.exe` 跑，PATH 里裸 python 没有 zstandard。）
 
-### 路线 P —— 离线补丁工具（当前主用）
+### 路线 P —— 离线补丁工具（当前主用，已能打进上游官方 pck）
 
 ```text
 P① make win
     → out/win/czt.pck 是「上游源码 + boot/pad/portable/guide_panel」的纯净导出, 不含任何注入。
-    这就是分发给用户的基准 pck (或用户手上已有的那份)。
+    再跑 tools/build_vendor_pck.py <GDRE> out/win/czt.pck 注入 vendor 14 个 —— 这才是
+    「本项目完整包」的 czt.pck。注意: 该脚本不能用 python -I 跑 (import make_portable_mods 会失败)。
 
 P② make patch   (= tools/make_patch_pck.py <GDRE> out/patch/czt-patch.pck --godot=<引擎>)
-    编译 17 个脚本成 .gdc, 用 PCKPacker 打成 czt-patch.pck (约 614 KB):
-      14 个 vendor/lazy-patch (懒人补丁作者改动) + pad.gd + portable.gd + field/guide_panel.gd
+    编译 20 个脚本 + 4 个附属文件 → czt-patch.pck (约 653 KB / 668 KB):
+      14 个 vendor/lazy-patch (懒人补丁作者的改动)
+      pad.gd / field/guide_panel.gd (本仓库自有)
+      state.gd / field/tianshu_prod.gd / fame.gd / pod_key.gd (被上面那些文件调用的「宿主」, 见下)
     路径必须带 res:// 前缀, 与主 pck 条目一字不差。
 
 P③ 用户侧一键补丁: czt-patch-tool.exe
@@ -151,10 +155,17 @@ P③ 用户侧一键补丁: czt-patch-tool.exe
     产物 323 KB, 不依赖 GDRE / Godot / Python。
     双击 → 菜单 [1] 打补丁: 把 czt-patch.pck 的脚本写进 czt.pck, 原文件备份成 czt.pck.orig。
     菜单 [2] 恢复原版; [3] 打完直接启动游戏。命令行: --apply / --restore。
+    正常报告: 「替换 18 个脚本，新增 4 个」。
 
-P④ 验证:
-    - 补丁后 czt.pck 冒烟: MODS [...] 正常 + TITLE + 0 SCRIPT ERROR
-    - 反编译补丁 pck 做 16 项特征断言 (见 V④ 清单; tools/unpack_patch.py 直接吃补丁 pck)
+P④ 验证 (三段都要做, 少一段就会漏掉懒加载脚本的错):
+    1) 标题: MODS [...] + TITLE + 0 SCRIPT ERROR
+    2) 进地图: -- --game=czt --demo --sd --no-encounter --no-voice
+       日志出现 `[PI] field: physics hz=35` 才算补丁版 field.gd 真的在跑
+    3) 面板: -- --demo --mod=userdata/mods/GuidePanel-KOFmj.pod --guide=6
+       --shot=x.png --shot-delay=999 --shots=9,12
+       截到图 + SHOT 行里 busy=true = 面板已打开
+       坑: 标题画面的 --shot 截完就 quit, 必须用 --shot-delay=999 拖住它, 让 field 自己连拍
+    - 反编译补丁 pck 做特征断言 (tools/unpack_patch.py 直接吃补丁 pck)
     - --restore 后字节回到原大小, 游戏照常跑 (纯净上游行为)
 
 上游更新时:
@@ -162,14 +173,36 @@ P④ 验证:
     用户侧只换 czt.pck (或只换 czt-patch.pck), 再跑一次工具。
 ```
 
+**官方 pck 兼容性（2026-12 打通；四道坎，缺一条就起不来）**：
+
+1. **不能依赖 `class_name`**。`global_script_class_cache.cfg` 是全局类注册表，官方 pck 里没有
+   `GuidePanel` / `Portable` 这两条。改法：`const GuidePanel := preload("res://scripts/field/guide_panel.gd")`；
+   Portable 的路径判断内联进 game / mod_manager / state / fame
+   （`OS.get_executable_path().get_base_dir()` + `orig/` 探测，不引用类）。
+2. **补丁集合必须对「被调用方」封闭**。整替 14 个 vendor 文件时，这些文件会调用宿主脚本里的函数，
+   官方 pck 没有就编译失败：
+   - `State.status_mask` / `set_status_mask` / `clear_status`（battle.gd 的 _party_unit、main_menu 的解毒道具）
+   - `TianshuProd.egg_item`（menu_tianshu 的转生台页）
+   - `Fame.path`、`pod_key.gd`（主密钥）
+   → 这 4 个必须一起打进补丁。**只维护「我改了哪些文件」的白名单一定漏**，要按「谁被调用了」补。
+3. **新增脚本必须带 `xxx.gd.remap`**，内容 `[remap]\n\npath="res://xxx.gdc"\n`。
+   否则 `preload` / `load("res://xxx.gd")` 找不到 `.gdc`。官方 pck 里原有脚本都自带 remap，
+   只有我们新加的要自己补（导出时引擎自动生成，手工注入不会）。踩过两次：
+   `pod_key`（症状：加密 .pod 全报「缺少主密钥」）、`guide_panel`（症状：field.gd:8 preload does not exist）。
+   注意文件名是 `xxx.gd.remap`，不是 `xxx.gdc.remap`。
+4. **错误是连锁的**。真正的根因往往只有一条（例如 `battle.gd:678 st_mask` 类型推断失败），
+   其余一堆 `Failed to compile depended scripts` / `Could not resolve class "Battle"` 都是它带出来的。
+   看日志要抓**第一条 + 它指向的符号**，别顺着后面的错误乱改。
+5. **验证必须进地图**：`field.gd` 是懒加载的。`--quit-after` 停在标题画面时它根本没编译，
+   `preload` 缺文件这类错完全看不到（我们就这样放过了一次，直到用 `--demo` 真进游戏才暴露）。
+
 **PCK 改写细节（tools/pckfile.py，Python 参考实现）**：
 - Godot 4.4+ 的 pck: header 0x70 (`GDPC` + 版本 + `file_base` + `directory_offset`)，
   文件表在**文件末尾**；条目里 `offset` 是**相对 file_base** 的偏移，不是绝对偏移
   （踩过：按绝对偏移读会让所有文件错位，`global_script_class_cache.cfg` 直接解析失败）。
 - 替换脚本后数据长度变了，必须重排数据区并重算每个条目的 md5，否则引擎读到的内容错乱。
-- 上游官方 pck 里没有我们新增的 guide_panel / portable，工具会把它们**追加**进目录；
-  但 `class_name GuidePanel` 的注册信息在 `global_script_class_cache.cfg` 里，官方 pck 没有这条，
-  所以**补丁只保证在本项目导出的 czt.pck 上完整可用**。
+- 官方 pck 里没有我们新增的 guide_panel / pod_key，工具会把它们（含 .remap）**追加**进目录；
+  因为已经不依赖 `class_name`，追加后即可用 —— **补丁可以直接打在官方原版 pck 上**。
 
 **为什么不用「运行时 load_resource_pack 叠加」（试过，放弃）**：
 - 挂载时机必须是 `boot.gd` 的 `_init`：`_ready` 和 `_enter_tree` 都太晚 —— 引擎在 add_child 之前

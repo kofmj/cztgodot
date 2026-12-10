@@ -4,9 +4,13 @@ extends RefCounted
 ##   怪物 id → 进度 (每进一次战斗 +5, 收服 +10, …; 达到 100 记为完全认识), 道具 id (曾经得到过)
 ##   记载页「人」「物」两个页签按这里显示
 ## 苍之涛 user://fame.json (沿用), 别的游戏 user://<id>/fame.json;
-## 便携模式 (程序旁有 orig/) 落 <程序目录>/userdata/fame.json, 见 Portable (不依赖 game.gd, 补丁包同样生效)
+## 便携模式 (程序旁有 orig/) 落 <程序目录>/userdata/fame.json (不依赖 game.gd, 补丁包同样生效)
 static func path() -> String:
-	return Portable.path_in("fame.json", Game.user_path("fame.json"))
+	# 不用 Portable 类 —— 本文件会打进补丁包, 官方 pck 里没有这个全局类注册
+	var base := OS.get_executable_path().get_base_dir()
+	if DirAccess.dir_exists_absolute(base.path_join("orig")):
+		return base.path_join("userdata").path_join("fame.json")
+	return Game.user_path("fame.json")
 
 static var _data: Dictionary = {}
 static var _loaded := false

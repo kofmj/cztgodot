@@ -8,9 +8,13 @@ signal inventory_changed
 signal message(text: String)   # 「任务更新」「得到 X」等 (由事件脚本自己显示, 这里只做通知)
 
 ## 存档目录: 苍之涛 user://saves (沿用), 别的游戏 user://<id>/saves;
-## 便携模式 (程序旁有 orig/) 落 <程序目录>/userdata/saves, 见 Portable; 本类不依赖 game.gd, 第三方补丁替换 game.gdc 后便携存档照样生效
+## 便携模式 (程序旁有 orig/) 落 <程序目录>/userdata/saves; 本类不依赖 game.gd, 第三方补丁替换 game.gdc 后便携存档照样生效
 static func save_dir() -> String:
-	return Portable.path_in("saves", Game.user_path("saves"))
+	# 不用 Portable 类 —— 本文件会打进补丁包, 官方 pck 里没有这个全局类注册
+	var base := OS.get_executable_path().get_base_dir()
+	if DirAccess.dir_exists_absolute(base.path_join("orig")):
+		return base.path_join("userdata").path_join("saves")
+	return Game.user_path("saves")
 
 var flags := {}              # 旗标号 → true
 var triggers_off := {}       # 事件号 → true (set_trigger 禁用)

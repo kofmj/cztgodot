@@ -11,7 +11,8 @@
             跟着上游走, 上游更新时重出一次。
   补丁 pck = 本工具产出, 只含「我们改过的脚本」的 .gdc:
                vendor/lazy-patch 的 14 个 (懒人补丁作者的全部改动)
-               pad.gd / portable.gd / field/guide_panel.gd (本仓库自有改动)
+               pad.gd / field/guide_panel.gd (本仓库自有改动; portable 不需要 —— 补丁里的
+               game/mod_manager 已内联便携判断, 不依赖 Portable 类)
              主 pck 换了版本, 补丁照旧叠加 —— 只要上游没动这 17 个文件。
 
 运行时: boot.gd (必须留在主 pck, 且是第一个 autoload) 把 <程序目录>/patches/*.pck
@@ -52,8 +53,31 @@ TARGETS = {
     "battle_hud":   ("vendor/lazy-patch/scripts/battle/battle_hud.gd", "scripts/battle/battle_hud.gdc"),
     # 本仓库自有 (主 pck 里已有同内容, 放进来让补丁自带完整自有代码; boot.gd 除外 —— 它正在运行)
     "pad":          ("godot/scripts/pad.gd",                           "scripts/pad.gdc"),
-    "portable":     ("godot/scripts/portable.gd",                      "scripts/portable.gdc"),
     "guide_panel":  ("godot/scripts/field/guide_panel.gd",             "scripts/field/guide_panel.gdc"),
+    # 被上面那些文件「调用」的宿主脚本 —— 不打进去的话, 补丁装到官方 pck 上会缺成员而编译失败:
+    #   state.gd       status_mask / set_status_mask / clear_status (战斗结束写回地图状态位, 解毒道具要用)
+    #   tianshu_prod   egg_item / 转生台表 (menu_tianshu 的转生台页要用)
+    #   fame.gd        便携 fame.json 路径
+    #   pod_key.gd     主密钥 (官方 pck 没有; 少了它加密的 .pod 攻略包装不上)
+    "state":        ("godot/scripts/state.gd",                         "scripts/state.gdc"),
+    "tianshu_prod": ("godot/scripts/field/tianshu_prod.gd",            "scripts/field/tianshu_prod.gdc"),
+    "fame":         ("godot/scripts/fame.gd",                          "scripts/fame.gdc"),
+    "pod_key":      ("godot/scripts/pod_key.gd",                       "scripts/pod_key.gdc"),
+}
+
+# 补丁里「主 pck 原本没有」的新脚本 (其余 18 个是整替已有条目)。
+# 它们必须额外带一张 .remap 重定向表, 否则 load("res://xxx.gd") / preload 找不到 .gdc ——
+# 官方 pck 里原有脚本都自带 .remap, 只有新加的没有, 导出时才会自动生成。
+NEW_SCRIPTS = [
+    "scripts/field/guide_panel.gdc",   # field.gd 里 preload 的就是 .gd 这个路径
+    "scripts/pod_key.gdc",             # pod.gd 的 KEY_SCRIPT = res://scripts/pod_key.gd
+]
+
+# 原样注入补丁 (不编译) 的附属文件: pck 内路径 -> 内容。
+# 注意文件名是「原路径 + .remap」(xxx.gd.remap), 不是 xxx.gdc.remap —— 引擎找的是前者。
+RAW = {
+    gdc[:-len(".gdc")] + ".gd.remap": ('[remap]\n\npath="res://%s"\n' % gdc).encode()
+    for gdc in NEW_SCRIPTS
 }
 
 MARK_FROM = 'print("MODS %s" % str('
@@ -104,6 +128,15 @@ def main():
         open(gdc_path, "wb").write(gdc_bytes)
         plan.append(["res://" + res, gdc_path])
         print(f"{name:14s} {len(gdc_bytes):7d}B -> {res}")
+
+    # 原样注入 (不编译) 的附属文件。新增脚本必须带 .remap, 否则 load("res://scripts/xxx.gd")
+    # 找不到 .gdc —— 官方 pck 里原有脚本都有 .remap, 只有我们新加的要自己补。
+    for res, data in RAW.items():
+        p = os.path.join(work, res.replace("/", os.sep))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "wb").write(data)
+        plan.append(["res://" + res, p])
+        print(f"{'remap':14s} {len(data):7d}B -> {res}")
 
     plan_json = os.path.join(work, "plan.json")
     with open(plan_json, "w", encoding="utf-8") as f:
