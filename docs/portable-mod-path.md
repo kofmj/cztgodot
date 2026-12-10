@@ -18,11 +18,12 @@
   在上游含 PR #14/#15 + 本仓库便携改动的基础上逐函数合入作者特性）。
 - 构建只需 `make win` → `tools/build_vendor_pck.py`：编译 vendor 的 14 个 .gd 整替回 pck。
 - **一步到位，取代**「双击懒人补丁包 + make_portable_mods.py + merge_pr_items.py」三步。
-- 上游更新 = 正常 `git merge`；若新 diff 命中这 14 个文件，用 `tools/apply_author_hunks.py`
-  把上游新改动套到 vendor（失败项列清单人工处理）后重编。
+- 上游更新 = 正常 `git merge`；若新 diff 命中这 14 个文件，**按第 4 节 V① 的三方合并流程**
+  重同步 vendor（`git merge-file`，比 `tools/apply_author_hunks.py` 逐段套用可靠得多）后重编。
 - 完整性证明：`vendor/lazy-patch/MANIFEST.txt` 记录 14 个文件"编译→反编译"与发行版
   pck 反编译**语义等价**；运行时 17 项特征断言全过（见第 4 节 V 流程）。
 - 署名与规则见 `vendor/lazy-patch/NOTICE.md`。`godot/scripts/` 保持上游干净，PR 可正常提。
+- **当前基线：上游 0.1.38 / build 40**（2026-12-10 重同步，见 4.6 节记录）。
 
 **路线 B（回退，历史方案，工具仍在）—— 字节码手术：**
 若某版补丁作者改动太大不便并进 vendor，可回退到"反编译补丁产物 → 改 → 重编译 → 注回"
@@ -128,10 +129,18 @@ battle 作者加的是物理插值/遮挡物/调试 HUD，main_menu 作者改动
 
 ```text
 V① 仓库侧先合上游：git fetch origin; git merge origin/main (或 git fetch origin pull/N/head:prN; git merge prN)。
-    若上游新 diff 命中 vendor 的 14 个文件：
-      git show <旧基线>:godot/<f> > _old.gd ; git show <新>:godot/<f> > _new.gd
-      python tools\apply_author_hunks.py _old.gd _new.gd vendor\lazy-patch\<对应路径>
-      （报 FAIL 的 hunk 反编译人工核对后手工并入；全 0 FAIL 才算干净）
+    若上游新 diff 命中 vendor 的 14 个文件 → 三方合并重同步 vendor（不要用 apply_author_hunks 逐段套，
+    63 段里会有 20+ 段定位失败；git merge-file 的 22 个冲突块全是真语义冲突，可逐个裁决）：
+      对每个命中文件（vendor 是 CRLF、上游是 LF，先统一成 LF）：
+        git show <旧基线>:godot/<f> | tr -d '\r' > base
+        git show origin/main:godot/<f> | tr -d '\r' > new
+        tr -d '\r' < vendor/lazy-patch/<f> > mine
+        git merge-file -p --diff3 mine base new > merged
+     逐个解决 <<<<<<< 冲突块，写回时换回 CRLF。
+    裁决原则：① 作者特性一律保留；② 上游已自行实现同一功能的，采用上游（例 0.1.38 的 TianshuRebirth
+    逐地址逆完 420 行，取代本仓库 PR #14 的 TianshuProd 简化版）；③ 便携改动叠加在上游新接口上
+    （`Portable.path_in(<名>, Game.user_path(<名>))`）；④ 上游新增的 GameProfiles 节名 / 场景名等
+    抽象照抄，不要保留旧的硬编码。
     没命中 14 文件（state/fame/tianshu_prod 等）→ 源码合码即可，vendor 不动。
 
 V② make win 重出 exe+pck（用合并后的分支源码；含 boot/portable/state/tianshu_prod 等原生修复）
@@ -160,6 +169,32 @@ V⑤ 端到端：同 B⑥（删 APPDATA mods 残留 → 冒烟两次启动 0 SCR
 - `vendor/lazy-patch/MANIFEST.txt` 每次上游大版本更新后重生成一次（脚本见 NOTICE），
   确认"vendor 编译 vs 参考 pck 反编译"仍语义等价。
 - vendor 内作者改动都带 `[懒人补丁]` 标注，与上游/便携代码可区分。
+
+### 4.6 三方合并的坑（0.1.33 → 0.1.38 实测）
+
+- **换行符**：`vendor/lazy-patch/scripts/**` 是 CRLF，上游 `godot/scripts/**` 是 LF。不先统一，
+  `diff` 会把整个文件算成差异（battle.gd 报 8942 行差异，实际作者改动只有 253 行）。
+- **同名函数重复**：`git merge-file` 只在同位置冲突；上游**新增**一个与作者已有的同名函数
+  （如 0.1.38 给 `game.gd` 加了「鼠标动了退出键盘模式」的 `_input`，作者也有一个 Alt+Enter 全屏的
+  `_input`）时不会报冲突，结果是两个 `_input` 并存 → `Parse Error: Function "_input" has the same
+  name as a previously declared function`。合并后必须扫一遍**同缩进层**的重名函数：
+  按 `^(\t*)(?:static )?func (\w+)` 分组，同名同层就是真重复（不同缩进层 = 内嵌类，正常）。
+- **上游删/改的符号**：作者曾整体删掉宽屏居中那套（`_corner()` / `Game.ui_warp()`），
+  改成自己的 `corner` CanvasLayer + `_scroll_pos()`。三方合并若保留了上游引用这些已删符号的新行，
+  会直接编译失败。裁决时以"作者的这套是否还在"为准，别再补回上游的旧写法。
+- **启动多了一层**：0.1.38 起 `GameProfiles` 里苍之涛和黑龙都是 `ready: true`，
+  `GameProfiles.selectable().size() > 1` → 启动先进 `scenes/launcher.tscn`（选游戏画面）。
+  冒烟必须带 `--game=czt` 才直接进标题。
+- **用户参数位置**：导出 exe 的 `OS.get_cmdline_user_args()` 只认 `--` **之后**的参数。
+  `czt.exe --game=czt` 无效（会被当成引擎参数丢掉），要写 `czt.exe --log-file x.log --fixed-fps 30
+  --quit-after 700 -- --game=czt --bg --no-encounter`。引擎参数在前，游戏参数在后。
+- **导出 exe 不支持场景路径覆盖**：`czt.exe res://scenes/field.tscn` 直接
+  `Scene path was specified on the command line, but this Godot binary was compiled without support
+  for path overrides`。所以攻略面板 / 地图内功能只能**用编辑器跑**验证：把 vendor 的 14 个 .gd
+  临时拷进 `godot/scripts/`（同名整替，正是 pck 里跑的那份代码），跑完 `git checkout --` 还原。
+- **懒加载脚本的语法错抓不到**：`--headless --quit` 只会实例化 autoload（game/boot/state/mods），
+  `battle.gd` / `dialog.gd` 这类要进战斗/开对话框才加载，语法错不会暴露。
+  真正的编译闸是 `build_vendor_pck.py --check`（14 个文件全部过 gdRE 编译 + 回读函数）。
 
 ### 路线 B —— 字节码手术（回退：仅当 vendor 无法及时跟进某版补丁时用）
 
