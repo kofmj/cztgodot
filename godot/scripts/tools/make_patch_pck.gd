@@ -1,5 +1,6 @@
 extends SceneTree
-## 打「补丁 pck」: 只含替换用的脚本字节码, 运行时由 boot.gd 用 load_resource_pack 叠加到主 pck 之上。
+## 打「补丁 pck」: 只含我们改过/新增的脚本字节码 + 基线清单; 由用户侧 czt-patch-tool.exe
+## 在游戏运行前离线写进 czt.pck (不是运行时叠加)。
 ## godot --headless --path godot -s res://scripts/tools/make_patch_pck.gd -- <plan.json> <out.pck>
 ## plan.json: [[ "res://scripts/game.gdc", "D:/.../game.gdc" ], ...]
 ## 路径必须与主 pck 里完全一致 (导出时是 .gdc), 否则不会覆盖。

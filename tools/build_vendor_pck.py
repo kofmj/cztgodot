@@ -1,4 +1,4 @@
-"""vendor 构建: 把 vendor/lazy-patch 的 14 个 .gd 编译成 gdc 注回 pck, 一步到位.
+"""vendor 构建: 把 vendor/lazy-patch 下的全部 .gd (自动扫描) 编译成 gdc 注回 pck, 一步到位.
 
     python tools/build_vendor_pck.py <GDRE目录> <czt.pck> [--check]
 
@@ -17,26 +17,17 @@
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I 隔离模式不把脚本目录加进 sys.path
 import make_portable_mods as m
+import patch_sources as ps
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VENDOR = os.path.join(ROOT, "vendor", "lazy-patch", "scripts")
+ROOT = ps.ROOT
+VENDOR = ps.VENDOR_DIR
+# 自动扫描 vendor/lazy-patch/scripts 下的全部 .gd (不再手写清单, 与补丁工具共用同一套推导)
 # name -> (vendor 相对路径, pck 内 res:// 路径)
 TARGETS = {
-    "game":        ("game.gd",                    "scripts/game.gdc"),
-    "title":       ("title.gd",                   "scripts/title.gdc"),
-    "mod_manager": ("mod_manager.gd",             "scripts/mod_manager.gdc"),
-    "hd_textures": ("hd_textures.gd",             "scripts/hd_textures.gdc"),
-    "fx":          ("fx.gd",                      "scripts/fx.gdc"),
-    "dialog":      ("field/dialog.gd",            "scripts/field/dialog.gdc"),
-    "field":       ("field/field.gd",             "scripts/field/field.gdc"),
-    "field_actor": ("field/field_actor.gd",       "scripts/field/field_actor.gdc"),
-    "main_menu":   ("field/main_menu.gd",         "scripts/field/main_menu.gdc"),
-    "menu_jizai":  ("field/menu_jizai.gd",        "scripts/field/menu_jizai.gdc"),
-    "menu_tianshu":("field/menu_tianshu.gd",      "scripts/field/menu_tianshu.gdc"),
-    "minimap":     ("field/minimap.gd",           "scripts/field/minimap.gdc"),
-    "battle":      ("battle/battle.gd",           "scripts/battle/battle.gdc"),
-    "battle_hud":  ("battle/battle_hud.gd",       "scripts/battle/battle_hud.gdc"),
+    name: (os.path.relpath(src, VENDOR).replace(os.sep, "/"), res)
+    for name, src, res in ps.vendor_targets()
 }
 
 

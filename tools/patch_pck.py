@@ -4,6 +4,7 @@
 也支持命令行 (自动化用):
     czt-patch-tool.exe                    交互菜单
     czt-patch-tool.exe --apply            直接打补丁
+    czt-patch-tool.exe --apply --force    跳过基线校验强制覆盖
     czt-patch-tool.exe --restore          直接恢复原版
     czt-patch-tool.exe --pck=x.pck --data=y.pck --out=z.pck
 
@@ -22,6 +23,33 @@ import pckfile
 
 APP = "苍之涛 · 攻略面板补丁工具"
 DATA_NAMES = ("czt-patch.pck", "patch.pck", "czt_patch.pck")
+MANIFEST_PATH = "__patch__/manifest.txt"   # 补丁包内的基线清单, 只用于校验, 不写进目标 pck
+
+
+def _md5hex(data):
+    return hashlib.md5(data).hexdigest()
+
+
+def parse_manifest(text):
+    """解析基线清单: 返回 (commit, label, [(path, orig|None|"*", new, kind)])"""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "CZTPATCH 1":
+        return None
+    commit = label = ""
+    entries = []
+    for line in lines[1:]:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("base "):
+            parts = line[5:].split(" ", 1)
+            commit = parts[0]
+            label = parts[1] if len(parts) > 1 else ""
+        elif line.startswith("file "):
+            f = line[5:].split()
+            if len(f) == 4:
+                entries.append((f[0], f[1], f[2], f[3]))
+    return commit, label, entries
 
 
 def app_dir():
@@ -88,7 +116,7 @@ def status(pck):
     return "已打补丁"
 
 
-def apply_patch(pck, data):
+def apply_patch(pck, data, force=False):
     bak = pck + ".orig"
     if not os.path.isfile(bak):
         shutil.copy2(pck, bak)
@@ -97,16 +125,61 @@ def apply_patch(pck, data):
         print(f"  沿用已有备份 {os.path.basename(bak)}（保留最早的原版）")
     src = pckfile.load(bak)
     patch = pckfile.load(data)
+
+    # 补丁完整性: 逐条比对目录里的 md5 与内容
+    for it in patch.items:
+        if _md5hex(patch.read(it["path"])) != it["md5"].hex():
+            print(f"  补丁包损坏: 条目校验失败 {it['path']}（请重新下载 czt-patch.pck）")
+            return False
+
+    # 基线清单: 目标 pck 必须与补丁基线一致, 否则拒绝 (避免覆盖上游更新)
+    manifest = parse_manifest(patch.read(MANIFEST_PATH)) if MANIFEST_PATH in patch.paths() else None
+    if manifest:
+        commit, label, entries = manifest
+        print(f"  补丁基线: {label} ({commit})")
+        cur = {it["path"]: _md5hex(src.read(it["path"])) for it in src.items}
+        conflicts = []
+        for path, orig, new, kind in entries:
+            c = cur.get(path)
+            if kind == "add":
+                ok = c is None or c == new
+            elif orig == "*":
+                ok = True
+            elif orig == "-":
+                ok = c is None or c == new
+            else:
+                ok = c in (orig, new)
+            if not ok:
+                conflicts.append(path)
+        if conflicts:
+            if not force:
+                print(f"  目标 czt.pck 与补丁基线不符: {len(conflicts)} 个文件对不上")
+                for x in conflicts[:8]:
+                    print(f"    {x}")
+                if len(conflicts) > 8:
+                    print(f"    … 另有 {len(conflicts) - 8} 个")
+                print("  可能原因: czt.pck 已被上游更新 / 被其它补丁改过 / 已整合过本补丁。")
+                print("  已放弃, 原 pck 未改动。请下载与当前版本对应的补丁; 确需覆盖请加 --force")
+                return False
+            print(f"  --force: 忽略 {len(conflicts)} 个与基线不符的文件")
+        else:
+            print(f"  基线校验通过: {len(entries)} 个文件与补丁对应")
+
     have = set(src.paths())
     repl, add = {}, {}
     for p in patch.paths():
+        if p == MANIFEST_PATH:
+            continue                     # 清单只用于校验, 不写进目标 pck
         if p in have:
             repl[p] = patch.read(p)
         else:
-            add[p] = patch.read(p)      # 上游 pck 里没有的新增脚本 (guide_panel / portable 等), 直接追加
+            add[p] = patch.read(p)      # 官方 pck 里没有的新增脚本 (guide_panel / pod_key), 直接追加
     total = len(repl) + len(add)
-    if total == 0 or len(repl) * 2 < total:
+    if manifest is None and (total == 0 or len(repl) * 2 < total):
         print(f"  补丁 {total} 个脚本里只命中 {len(repl)} 个 —— 版本对不上，已放弃（原 pck 未改动）")
+        return False
+    if total == 0:
+        print("  补丁包里没有任何脚本，已放弃（原 pck 未改动）")
         return False
     out = src.rebuild(repl, add)
     tmp = pck + ".tmp"
@@ -142,7 +215,7 @@ def launch(pck):
     return False
 
 
-def menu(pck, data):
+def menu(pck, data, force=False):
     while True:
         print()
         print("=" * 52)
@@ -169,14 +242,14 @@ def menu(pck, data):
             if not data:
                 print("  找不到补丁数据，无法打补丁")
                 continue
-            apply_patch(pck, data)
+            apply_patch(pck, data, force)
         elif c == "2":
             restore(pck)
         elif c == "3":
             if not data:
                 print("  找不到补丁数据，无法打补丁")
                 continue
-            if apply_patch(pck, data):
+            if apply_patch(pck, data, force):
                 launch(pck)
                 return 0
         elif c == "0" or c == "":
@@ -203,8 +276,8 @@ def main():
         if not data:
             print("找不到补丁数据 czt-patch.pck")
             return 2
-        return 0 if apply_patch(pck, data) else 4
-    rc = menu(pck, data)
+        return 0 if apply_patch(pck, data, "--force" in argv) else 4
+    rc = menu(pck, data, "--force" in argv)
     return rc
 
 

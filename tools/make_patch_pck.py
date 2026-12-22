@@ -1,26 +1,25 @@
-"""生成「运行时补丁 pck」: 只含替换用的脚本字节码, 不碰主 czt.pck.
+"""生成「一键补丁包」czt-patch.pck: 只含我们改过/新增的脚本字节码 + 基线清单.
 
-    python tools/make_patch_pck.py <GDRE目录> <输出.pck> [--godot=引擎] [--mark]
+    python tools/make_patch_pck.py <GDRE目录> <输出.pck> [--godot=引擎] [--base=官方pck] [--mark] [--check]
 
-为什么这样做:
-  主 pck 里的脚本字节码要改, Godot 只有两条路 —— 重打整个 pck (覆盖式, 上游一更新就得
-  重来一遍), 或者运行时 load_resource_pack 叠加一个只含差异文件的小 pck。本工具走后者。
+产物用法: 用户侧 czt-patch-tool.exe 把它写进 czt.pck (自动备份 czt.pck.orig, 可随时恢复).
+本工具不碰主 pck.
 
-分工:
-  主 pck  = make win 产出 (上游源码 + 本仓库新增的 boot/pad/portable/guide_panel),
-            跟着上游走, 上游更新时重出一次。
-  补丁 pck = 本工具产出, 只含「我们改过的脚本」的 .gdc:
-               vendor/lazy-patch 的 14 个 (懒人补丁作者的全部改动)
-               pad.gd / field/guide_panel.gd (本仓库自有改动; portable 不需要 —— 补丁里的
-               game/mod_manager 已内联便携判断, 不依赖 Portable 类)
-             主 pck 换了版本, 补丁照旧叠加 —— 只要上游没动这 17 个文件。
+补丁集合由 tools/patch_sources.py 自动推导 (vendor 全部 + 相对 origin/main 有改动的宿主脚本),
+不再手写白名单 —— 以后新增/修改脚本自动进补丁.
 
-运行时: boot.gd (必须留在主 pck, 且是第一个 autoload) 把 <程序目录>/patches/*.pck
-按文件名排序依次 load_resource_pack(p, true) 叠加; 它执行时 Game/State/Mods/Pad 尚未
-实例化, 所以被替换的字节码从第一个脚本起就生效。
+基线清单 (__patch__/manifest.txt, 纯文本, 供 Rust 工具免依赖解析):
+    CZTPATCH 1
+    base <commit> <上游提交标题>
+    file <pck内路径> <原版md5|-> <补丁后md5> <replace|add>
+  · 原版md5 来自 --base 指定的官方 pck; "-" 表示基线里本来没有 (新增脚本);
+    "*" 表示没给官方 pck、该文件的基线未知 (工具跳过该文件的校验)
+  · 工具打补丁前逐条比对: 目标 pck 的 md5 必须等于「原版」或「补丁后」,
+    否则说明目标 pck 与补丁基线不符 (上游已更新/被别的补丁改过), 直接拒绝并列出冲突文件.
 
---mark: 给补丁里的 mod_manager 加可见标记, 用于确认补丁真的生效 (验证用, 别发布)。
+--mark: 给 mod_manager / title 加可见标记, 用于确认补丁真的生效 (验证用, 别发布).
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -29,62 +28,42 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I 隔离模式不把脚本目录加进 sys.path
 import make_portable_mods as m
+import patch_sources as ps
+from pckfile import Pck
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VENDOR = os.path.join(ROOT, "vendor", "lazy-patch", "scripts")
+ROOT = ps.ROOT
 GODOT_DIR = os.path.join(ROOT, "godot")
-
-# 名字 -> (源文件相对 ROOT, pck 内 res:// 路径)
-TARGETS = {
-    # 懒人补丁作者的 14 个 (与 tools/build_vendor_pck.py 保持一致)
-    "game":         ("vendor/lazy-patch/scripts/game.gd",              "scripts/game.gdc"),
-    "title":        ("vendor/lazy-patch/scripts/title.gd",             "scripts/title.gdc"),
-    "mod_manager":  ("vendor/lazy-patch/scripts/mod_manager.gd",       "scripts/mod_manager.gdc"),
-    "hd_textures":  ("vendor/lazy-patch/scripts/hd_textures.gd",       "scripts/hd_textures.gdc"),
-    "fx":           ("vendor/lazy-patch/scripts/fx.gd",                "scripts/fx.gdc"),
-    "dialog":       ("vendor/lazy-patch/scripts/field/dialog.gd",      "scripts/field/dialog.gdc"),
-    "field":        ("vendor/lazy-patch/scripts/field/field.gd",       "scripts/field/field.gdc"),
-    "field_actor":  ("vendor/lazy-patch/scripts/field/field_actor.gd", "scripts/field/field_actor.gdc"),
-    "main_menu":    ("vendor/lazy-patch/scripts/field/main_menu.gd",   "scripts/field/main_menu.gdc"),
-    "menu_jizai":   ("vendor/lazy-patch/scripts/field/menu_jizai.gd",  "scripts/field/menu_jizai.gdc"),
-    "menu_tianshu": ("vendor/lazy-patch/scripts/field/menu_tianshu.gd", "scripts/field/menu_tianshu.gdc"),
-    "minimap":      ("vendor/lazy-patch/scripts/field/minimap.gd",     "scripts/field/minimap.gdc"),
-    "battle":       ("vendor/lazy-patch/scripts/battle/battle.gd",     "scripts/battle/battle.gdc"),
-    "battle_hud":   ("vendor/lazy-patch/scripts/battle/battle_hud.gd", "scripts/battle/battle_hud.gdc"),
-    # 本仓库自有 (主 pck 里已有同内容, 放进来让补丁自带完整自有代码; boot.gd 除外 —— 它正在运行)
-    "pad":          ("godot/scripts/pad.gd",                           "scripts/pad.gdc"),
-    "guide_panel":  ("godot/scripts/field/guide_panel.gd",             "scripts/field/guide_panel.gdc"),
-    # 被上面那些文件「调用」的宿主脚本 —— 不打进去的话, 补丁装到官方 pck 上会缺成员而编译失败:
-    #   state.gd       status_mask / set_status_mask / clear_status (战斗结束写回地图状态位, 解毒道具要用)
-    #   tianshu_prod   egg_item / 转生台表 (menu_tianshu 的转生台页要用)
-    #   fame.gd        便携 fame.json 路径
-    #   pod_key.gd     主密钥 (官方 pck 没有; 少了它加密的 .pod 攻略包装不上)
-    "state":        ("godot/scripts/state.gd",                         "scripts/state.gdc"),
-    "tianshu_prod": ("godot/scripts/field/tianshu_prod.gd",            "scripts/field/tianshu_prod.gdc"),
-    "fame":         ("godot/scripts/fame.gd",                          "scripts/fame.gdc"),
-    "pod_key":      ("godot/scripts/pod_key.gd",                       "scripts/pod_key.gdc"),
-}
-
-# 补丁里「主 pck 原本没有」的新脚本 (其余 18 个是整替已有条目)。
-# 它们必须额外带一张 .remap 重定向表, 否则 load("res://xxx.gd") / preload 找不到 .gdc ——
-# 官方 pck 里原有脚本都自带 .remap, 只有新加的没有, 导出时才会自动生成。
-NEW_SCRIPTS = [
-    "scripts/field/guide_panel.gdc",   # field.gd 里 preload 的就是 .gd 这个路径
-    "scripts/pod_key.gdc",             # pod.gd 的 KEY_SCRIPT = res://scripts/pod_key.gd
-]
-
-# 原样注入补丁 (不编译) 的附属文件: pck 内路径 -> 内容。
-# 注意文件名是「原路径 + .remap」(xxx.gd.remap), 不是 xxx.gdc.remap —— 引擎找的是前者。
-RAW = {
-    gdc[:-len(".gdc")] + ".gd.remap": ('[remap]\n\npath="res://%s"\n' % gdc).encode()
-    for gdc in NEW_SCRIPTS
-}
+MANIFEST_PATH = "__patch__/manifest.txt"
 
 MARK_FROM = 'print("MODS %s" % str('
 MARK_TO = 'print("MODS [PATCH] %s" % str('
-# 场景脚本 (Boot 之后才加载) 的标记: 用来区分「补丁 pck 挂上了但只对新加载的资源生效」和「完全没生效」
 MARK_TITLE_FROM = 'print("TITLE screen entered")'
 MARK_TITLE_TO = 'print("TITLE [PATCH] screen entered")'
+
+
+def md5hex(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest()
+
+
+def read_base_md5(base_pck: str) -> dict:
+    """官方 pck 里各条目的内容 md5: {路径: hex}"""
+    p = Pck(open(base_pck, "rb").read())
+    return {it["path"]: md5hex(p.read(it["path"])) for it in p.items}
+
+
+def build_manifest(entries, base_pck, new_md5: dict) -> str:
+    lines = ["CZTPATCH 1", f"base {ps.base_commit()} {ps.base_label()}"]
+    base = read_base_md5(base_pck) if base_pck else None
+    for t in entries:
+        res = t["res"]
+        if base is not None:
+            orig = base.get(res, "-")
+            kind = "replace" if res in base else "add"
+        else:
+            orig = "-" if t["is_new"] else "*"
+            kind = "add" if t["is_new"] else "replace"
+        lines.append(f"file {res} {orig} {new_md5[res]} {kind}")
+    return "\n".join(lines) + "\n"
 
 
 def main():
@@ -100,13 +79,21 @@ def main():
     if not os.path.isfile(godot):
         sys.exit(f"找不到 Godot 引擎: {godot} (用 --godot= 指定)")
 
+    base_pck = opts.get("--base")
+    if base_pck:
+        base_pck = os.path.abspath(base_pck)
+        if not os.path.isfile(base_pck):
+            sys.exit(f"找不到官方基线 pck: {base_pck} (用 --base= 指定, 或省略)")
+    entries = ps.collect()
+    if not entries:
+        sys.exit("推导不出任何补丁目标 (patch_sources.collect() 为空)")
+
     os.makedirs(os.path.dirname(out_pck), exist_ok=True)
     work = tempfile.mkdtemp(prefix="czt_patch_")
     plan = []
-    for name, (rel, res) in TARGETS.items():
-        src = os.path.join(ROOT, rel.replace("/", os.sep))
-        if not os.path.isfile(src):
-            sys.exit(f"缺少源文件: {src}")
+    new_md5 = {}
+    for t in entries:
+        name, src, res = t["name"], t["src"], t["res"]
         text = open(src, encoding="utf-8").read()
         if mark and name == "mod_manager":
             if MARK_FROM not in text:
@@ -122,28 +109,41 @@ def main():
         with open(gd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         gdc_bytes = m.compile_gd(wd, gd, os.path.join(wd, "o"))
-        # 补丁里放编译好的字节码, 路径与主 pck 完全一致 (.gdc), 才会被覆盖
         gdc_path = os.path.join(work, res.replace("/", os.sep))
         os.makedirs(os.path.dirname(gdc_path), exist_ok=True)
         open(gdc_path, "wb").write(gdc_bytes)
         plan.append(["res://" + res, gdc_path])
-        print(f"{name:14s} {len(gdc_bytes):7d}B -> {res}")
+        new_md5[res] = md5hex(gdc_bytes)
+        tag = "新增" if t["is_new"] else "替换"
+        print(f"{tag} {t['source']:6s} {name:16s} {len(gdc_bytes):7d}B -> {res}")
 
-    # 原样注入 (不编译) 的附属文件。新增脚本必须带 .remap, 否则 load("res://scripts/xxx.gd")
-    # 找不到 .gdc —— 官方 pck 里原有脚本都有 .remap, 只有我们新加的要自己补。
-    for res, data in RAW.items():
-        p = os.path.join(work, res.replace("/", os.sep))
+    # 新增脚本 (官方 pck 里没有的) 必须带 .gd.remap 重定向表, 否则
+    # load("res://xxx.gd") / preload 找不到 .gdc; 文件名是「原路径 + .remap」.
+    for t in entries:
+        if not t["is_new"]:
+            continue
+        res = t["res"]
+        remap_path = res[:-len(".gdc")] + ".gd.remap"
+        data = ('[remap]\n\npath="res://%s"\n' % res).encode()
+        p = os.path.join(work, remap_path.replace("/", os.sep))
         os.makedirs(os.path.dirname(p), exist_ok=True)
         open(p, "wb").write(data)
-        plan.append(["res://" + res, p])
-        print(f"{'remap':14s} {len(data):7d}B -> {res}")
+        plan.append(["res://" + remap_path, p])
+        print(f"remap  {'':6s} {'':16s} {len(data):7d}B -> {remap_path}")
+
+    # 基线清单: 工具用它校验目标 pck 是否与补丁基线一致
+    manifest = build_manifest(entries, base_pck, new_md5)
+    mp = os.path.join(work, "manifest.txt")
+    open(mp, "wb").write(manifest.encode("utf-8"))
+    plan.append(["res://" + MANIFEST_PATH, mp])
+    print(f"清单   base={ps.base_commit()} {ps.base_label()}  官方pck基线={'有' if base_pck else '无(跳过原版校验)'}")
 
     plan_json = os.path.join(work, "plan.json")
     with open(plan_json, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False)
 
     if check_only:
-        print(f"{len(plan)} 个脚本全部编译通过 (--check, 未打包)")
+        print(f"{len(entries)} 个脚本全部编译通过 (--check, 未打包)")
         return
 
     cmd = [godot, "--headless", "--path", GODOT_DIR, "-s",

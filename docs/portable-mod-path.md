@@ -14,13 +14,18 @@
 这 14 个脚本，打完补丁就在运行时被覆盖。现在有三套处理路线：
 
 **路线 P（当前主用，推荐）—— 离线一键补丁，直接改写用户手上的 pck：**
-- 我们改过的脚本编译成**独立补丁包** `czt-patch.pck`（约 653 KB / 668 KB），
-  由用户侧单文件工具 `czt-patch-tool.exe`（Rust 323 KB，零依赖）**在游戏运行前**写进 `czt.pck`。
+- 我们改过的脚本编译成**独立补丁包** `czt-patch.pck`（约 655 KB），
+  由用户侧单文件工具 `czt-patch-tool.exe`（Rust 约 330 KB，零依赖）**在游戏运行前**写进 `czt.pck`。
+- 补丁集合由 `tools/patch_sources.py` **自动推导**（vendor 全部 + 相对 origin/main 有改动的宿主脚本），
+  不再手写白名单；新增/修改脚本自动进补丁。
+- 补丁自带**基线清单** `__patch__/manifest.txt`（原版 md5 / 补丁后 md5 / replace|add）。
+  工具打补丁前逐文件校验：目标 pck 与基线不符（上游更新/被别的补丁改过）就拒绝并列出冲突文件，
+  不静默覆盖上游修复；另校验补丁 pck 自身完整性（损坏直接拒绝）。确需覆盖用 `--apply --force`。
 - 打补丁前自动把原 pck 备份成 `czt.pck.orig`，菜单 [2] 一键恢复（实测恢复后 md5 与原版一致）。
 - **可以直接打在官方原版 pck 上**：不再依赖 `class_name`（改 preload / 内联），
   并把被调用的宿主脚本（state / tianshu_prod / fame / pod_key）一起打进补丁，
   新增脚本自带 `.remap`。官方 pck + 补丁实测：0 SCRIPT ERROR、MODS 正常、能进地图、攻略面板可开。
-- 上游更新时重出补丁即可；用户侧只换 `czt-patch.pck`（600 KB）再点一次。
+- 上游更新时重出补丁即可；用户侧只换 `czt-patch.pck` 再点一次。
 - 细节与四道坎见第 4 节「路线 P」；验证要分标题 / 进地图 / 开面板三段做。
 
 **路线 V（备选，保留）—— vendor 源码合并 + 整替注入：**
@@ -139,23 +144,33 @@ battle 作者加的是物理插值/遮挡物/调试 HUD，main_menu 作者改动
 ```text
 P① make win
     → out/win/czt.pck 是「上游源码 + boot/pad/portable/guide_panel」的纯净导出, 不含任何注入。
-    再跑 tools/build_vendor_pck.py <GDRE> out/win/czt.pck 注入 vendor 14 个 —— 这才是
-    「本项目完整包」的 czt.pck。注意: 该脚本不能用 python -I 跑 (import make_portable_mods 会失败)。
+    再跑 tools/build_vendor_pck.py <GDRE> out/win/czt.pck 注入 vendor (自动扫描全部 .gd) —— 这才是
+    「本项目完整包」的 czt.pck。
 
-P② make patch   (= tools/make_patch_pck.py <GDRE> out/patch/czt-patch.pck --godot=<引擎>)
-    编译 20 个脚本 + 4 个附属文件 → czt-patch.pck (约 653 KB / 668 KB):
-      14 个 vendor/lazy-patch (懒人补丁作者的改动)
-      pad.gd / field/guide_panel.gd (本仓库自有)
-      state.gd / field/tianshu_prod.gd / fame.gd / pod_key.gd (被上面那些文件调用的「宿主」, 见下)
+P② make patch   (= tools/make_patch_pck.py <GDRE> out/patch/czt-patch.pck --godot=<引擎> --base=<官方pck>)
+    补丁集合由 tools/patch_sources.py **自动推导**, 不再手写白名单:
+      · vendor/lazy-patch/scripts 下全部 .gd (自动扫描, 与 build_vendor_pck 同一份推导)
+      · godot/scripts 下相对 origin/main 有改动/新增的宿主脚本 (boot/portable/tools/tests 除外)
+      · vendor 覆盖同名 godot 路径时以 vendor 为准
+    当前 20 个脚本 + 新增脚本的 .gd.remap + 1 份基线清单 __patch__/manifest.txt → 约 655 KB。
     路径必须带 res:// 前缀, 与主 pck 条目一字不差。
+    BASE_PCK 默认 ../game/czt.pck.orig (官方原版 pck); 没有它也能出包, 只是清单里原版 md5 记 "*",
+    工具退回旧的命中率判断。
 
 P③ 用户侧一键补丁: czt-patch-tool.exe
     源码 tools/patch_tool_rs/main.rs (Rust, 纯 std), 编译:
-      rustc -O -C strip=symbols -o czt-patch-tool.exe tools/patch_tool_rs/main.rs
-    产物 323 KB, 不依赖 GDRE / Godot / Python。
+      rustc -O -C strip=symbols -o out/patch/czt-patch-tool.exe tools/patch_tool_rs/main.rs
+    产物约 330 KB, 不依赖 GDRE / Godot / Python。
     双击 → 菜单 [1] 打补丁: 把 czt-patch.pck 的脚本写进 czt.pck, 原文件备份成 czt.pck.orig。
-    菜单 [2] 恢复原版; [3] 打完直接启动游戏。命令行: --apply / --restore。
-    正常报告: 「替换 18 个脚本，新增 4 个」。
+    菜单 [2] 恢复原版; [3] 打完直接启动游戏。命令行: --apply / --apply --force / --restore。
+    正常报告: 「补丁基线: Bump build 40 (0.1.38) (a775e45)」+「基线校验通过: 20 个文件」
+              +「替换 18 个脚本，新增 4 个」。
+    工具内置两道校验:
+      · 补丁完整性: 逐条比对补丁 pck 目录 md5 与内容, 损坏(下载截断/被改)直接拒绝;
+      · 基线兼容性: 对备份里的目标 pck 逐文件比对 md5 —— 必须等于「原版」或「补丁后」,
+        否则列出冲突文件并放弃 (原因: 上游已更新 / 被别的补丁改过 / 已整合过本补丁),
+        避免把上游修复静默覆盖回旧版。确需覆盖用 --apply --force。
+      · 清单只用于校验, 不会写进目标 pck。
 
 P④ 验证 (三段都要做, 少一段就会漏掉懒加载脚本的错):
     1) 标题: MODS [...] + TITLE + 0 SCRIPT ERROR
@@ -167,10 +182,18 @@ P④ 验证 (三段都要做, 少一段就会漏掉懒加载脚本的错):
        坑: 标题画面的 --shot 截完就 quit, 必须用 --shot-delay=999 拖住它, 让 field 自己连拍
     - 反编译补丁 pck 做特征断言 (tools/unpack_patch.py 直接吃补丁 pck)
     - --restore 后字节回到原大小, 游戏照常跑 (纯净上游行为)
+    - 负面用例: 对「我们的整合版 pck」打补丁应被基线校验拒绝并列出冲突文件; --force 后仍可用
+    - 官方基线 pck 可复现: git worktree add tmp/upstream origin/main →
+      godot --headless --path tmp/upstream/godot --export-release "Windows Desktop" tmp/official/czt.exe
+      (实测导出 1,989,788 字节, 与历史官方 pck 一致, 基线校验照样通过)
 
 上游更新时:
-    git merge origin/main → 命中 vendor 14 文件则按 V① 三方合并 → make win + make patch 重出两件套。
+    git fetch origin → git merge origin/main → 命中 vendor 文件则按 V① 三方合并
+    → 重新导出官方基线 pck (见上) → make win + build_vendor_pck + make patch 重出两件套。
     用户侧只换 czt.pck (或只换 czt-patch.pck), 再跑一次工具。
+    · 若只更新了补丁脚本: 补丁集合自动跟着变, 不用改任何清单。
+    · 若上游改了补丁覆盖的脚本而我们还没合并: 用户打补丁时基线校验会拒绝并列出那些文件,
+      不会把上游的新代码覆盖回旧版。
 ```
 
 **官方 pck 兼容性（2026-12 打通；四道坎，缺一条就起不来）**：

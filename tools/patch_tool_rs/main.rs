@@ -6,7 +6,13 @@
 // 用法:
 //   czt-patch-tool.exe              交互菜单
 //   czt-patch-tool.exe --apply      直接打补丁
+//   czt-patch-tool.exe --apply --force  跳过基线校验强制覆盖（目标 pck 与补丁基线不符时）
 //   czt-patch-tool.exe --restore    直接恢复原版
+//
+// 补丁包 (czt-patch.pck) 自带 __patch__/manifest.txt:
+//   逐条记录 路径 / 原版md5 / 补丁后md5 / replace|add。打补丁前对目标 pck (备份) 逐条比对:
+//   目标 md5 必须等于「原版」或「补丁后」, 否则说明目标 pck 与补丁基线不符
+//   (上游已更新 / 被别的补丁改过), 直接拒绝并列出冲突文件, 不会静默覆盖上游修复。
 //
 // PCK 格式 (Godot 4.4+, pack_version 4, 实测 4.7.2):
 //   header 0x70:
@@ -29,11 +35,14 @@ unsafe extern "system" {
 const HEADER: usize = 0x70;
 const ALIGN: usize = 16;
 const DATA_NAMES: [&str; 3] = ["czt-patch.pck", "patch.pck", "czt_patch.pck"];
+/// 补丁包里的基线清单条目; 只用于校验, 不会写进目标 pck
+const MANIFEST_PATH: &str = "__patch__/manifest.txt";
 
 struct Item {
     path: String,
     offset: u64,
     size: u64,
+    digest: [u8; 16],
     flags: u32,
 }
 
@@ -83,9 +92,11 @@ impl Pck {
             }
             let offset = u64le(&raw, off);
             let size = u64le(&raw, off + 8);
+            let mut digest = [0u8; 16];
+            digest.copy_from_slice(&raw[off + 16..off + 32]);
             let flags = u32le(&raw, off + 32);
             off += 36;
-            items.push(Item { path, offset, size, flags });
+            items.push(Item { path, offset, size, digest, flags });
         }
         Ok(Pck { raw, file_base, items })
     }
@@ -93,6 +104,20 @@ impl Pck {
     fn data_of(&self, it: &Item) -> &[u8] {
         let s = self.file_base as usize + it.offset as usize;
         &self.raw[s..s + it.size as usize]
+    }
+
+    /// 校验目录里每个条目的 md5 与内容一致 (发现下载损坏 / 文件被截断)
+    fn verify(&self) -> Result<(), String> {
+        for it in &self.items {
+            if md5(self.data_of(it)) != it.digest {
+                return Err(format!("条目校验失败: {}", it.path));
+            }
+        }
+        Ok(())
+    }
+
+    fn find(&self, path: &str) -> Option<&Item> {
+        self.items.iter().find(|i| i.path == path)
     }
 
     fn rebuild(&self, repl: &HashMap<String, Vec<u8>>, adds: &[(String, Vec<u8>)]) -> Vec<u8> {
@@ -201,6 +226,80 @@ fn md5(input: &[u8]) -> [u8; 16] {
     out
 }
 
+// ---------------- 补丁基线清单 ----------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Orig {
+    Md5([u8; 16]),
+    Absent,
+    Unknown,
+}
+
+struct MEntry {
+    path: String,
+    orig: Orig,
+    new: [u8; 16],
+    add: bool,
+}
+
+struct Manifest {
+    commit: String,
+    label: String,
+    entries: Vec<MEntry>,
+}
+
+fn unhex16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let hi = (b[i * 2] as char).to_digit(16)?;
+        let lo = (b[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn parse_manifest(text: &str) -> Option<Manifest> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "CZTPATCH 1" {
+        return None;
+    }
+    let mut commit = String::new();
+    let mut label = String::new();
+    let mut entries = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("base ") {
+            let mut parts = rest.splitn(2, ' ');
+            commit = parts.next().unwrap_or("").to_string();
+            label = parts.next().unwrap_or("").to_string();
+        } else if let Some(rest) = line.strip_prefix("file ") {
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            if f.len() != 4 {
+                continue;
+            }
+            let orig = match f[1] {
+                "-" => Orig::Absent,
+                "*" => Orig::Unknown,
+                h => Orig::Md5(unhex16(h)?),
+            };
+            entries.push(MEntry {
+                path: f[0].to_string(),
+                orig,
+                new: unhex16(f[2])?,
+                add: f[3] == "add",
+            });
+        }
+    }
+    Some(Manifest { commit, label, entries })
+}
+
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -264,7 +363,7 @@ fn with_ext(p: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn apply(pck: &Path, data: &Path) -> Result<(), String> {
+fn apply(pck: &Path, data: &Path, force: bool) -> Result<(), String> {
     let bak = with_ext(pck, "orig");
     if !bak.is_file() {
         fs::copy(pck, &bak).map_err(|e| format!("备份失败: {}", e))?;
@@ -274,10 +373,64 @@ fn apply(pck: &Path, data: &Path) -> Result<(), String> {
     }
     let src = Pck::load(&bak)?;
     let patch = Pck::load(data)?;
+    patch
+        .verify()
+        .map_err(|e| format!("补丁包损坏: {}（请重新下载 czt-patch.pck）", e))?;
+
+    // 基线清单: 校验目标 pck 是否与补丁基线一致, 不符就拒绝 (避免覆盖上游更新)
+    let manifest = patch
+        .find(MANIFEST_PATH)
+        .and_then(|it| std::str::from_utf8(patch.data_of(it)).ok())
+        .and_then(parse_manifest);
+    if let Some(m) = &manifest {
+        println!("  补丁基线: {} ({})", m.label, m.commit);
+        let src_md5: HashMap<&str, [u8; 16]> = src
+            .items
+            .iter()
+            .map(|i| (i.path.as_str(), md5(src.data_of(i))))
+            .collect();
+        let mut conflicts: Vec<&str> = Vec::new();
+        for e in &m.entries {
+            let cur = src_md5.get(e.path.as_str());
+            let ok = if e.add {
+                cur.is_none() || cur == Some(&e.new)
+            } else {
+                match e.orig {
+                    Orig::Md5(o) => cur == Some(&o) || cur == Some(&e.new),
+                    Orig::Unknown => true,
+                    Orig::Absent => cur.is_none() || cur == Some(&e.new),
+                }
+            };
+            if !ok {
+                conflicts.push(e.path.as_str());
+            }
+        }
+        if !conflicts.is_empty() {
+            if !force {
+                let mut msg = format!("目标 czt.pck 与补丁基线不符: {} 个文件对不上\n", conflicts.len());
+                for p in conflicts.iter().take(8) {
+                    msg.push_str(&format!("    {}\n", p));
+                }
+                if conflicts.len() > 8 {
+                    msg.push_str(&format!("    … 另有 {} 个\n", conflicts.len() - 8));
+                }
+                msg.push_str("  可能原因: czt.pck 已被上游更新 / 被其它补丁改过 / 已整合过本补丁。\n");
+                msg.push_str("  已放弃, 原 pck 未改动。请下载与当前版本对应的补丁; 确需覆盖请加 --force");
+                return Err(msg);
+            }
+            println!("  --force: 忽略 {} 个与基线不符的文件", conflicts.len());
+        } else {
+            println!("  基线校验通过: {} 个文件与补丁对应", m.entries.len());
+        }
+    }
+
     let have: HashSet<&str> = src.items.iter().map(|i| i.path.as_str()).collect();
     let mut repl: HashMap<String, Vec<u8>> = HashMap::new();
     let mut adds: Vec<(String, Vec<u8>)> = Vec::new();
     for it in &patch.items {
+        if it.path == MANIFEST_PATH {
+            continue; // 清单只用于校验, 不写进目标 pck
+        }
         if have.contains(it.path.as_str()) {
             repl.insert(it.path.clone(), patch.data_of(it).to_vec());
         } else {
@@ -285,12 +438,15 @@ fn apply(pck: &Path, data: &Path) -> Result<(), String> {
         }
     }
     let total = repl.len() + adds.len();
-    if total == 0 || repl.len() * 2 < total {
+    if manifest.is_none() && (total == 0 || repl.len() * 2 < total) {
         return Err(format!(
             "补丁 {} 个脚本里只命中 {} 个 —— 版本对不上，已放弃（原 pck 未改动）",
             total,
             repl.len()
         ));
+    }
+    if total == 0 {
+        return Err("补丁包里没有任何脚本，已放弃（原 pck 未改动）".into());
     }
     let out = src.rebuild(&repl, &adds);
     let tmp = with_ext(pck, "tmp");
@@ -361,7 +517,7 @@ fn menu(pck: &Path, data: Option<&Path>) {
         match line.trim() {
             "1" => {
                 if let Some(d) = data {
-                    if let Err(e) = apply(pck, d) {
+                    if let Err(e) = apply(pck, d, false) {
                         println!("  {}", e);
                     }
                 } else {
@@ -375,7 +531,7 @@ fn menu(pck: &Path, data: Option<&Path>) {
             }
             "3" => {
                 if let Some(d) = data {
-                    if apply(pck, d).is_ok() {
+                    if apply(pck, d, false).is_ok() {
                         launch(pck);
                         return;
                     }
@@ -396,6 +552,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let restore_mode = args.iter().any(|a| a == "--restore");
     let apply_mode = args.iter().any(|a| a == "--apply");
+    let force = args.iter().any(|a| a == "--force");
 
     let pck = match find(&["czt.pck"], None) {
         Some(p) => p,
@@ -419,7 +576,7 @@ fn main() {
     if apply_mode {
         match data {
             Some(d) => {
-                if let Err(e) = apply(&pck, &d) {
+                if let Err(e) = apply(&pck, &d, force) {
                     println!("  {}", e);
                     pause();
                     std::process::exit(4);
